@@ -1,0 +1,2 @@
+Thu Dec 31 14:48:42     2026
+Confirmatory test, fixed before any recording: data/mmlu-confirm-260.jsonl, one chain per question, probe every 128 tokens, primary rule p_min 0.99 stable 3, secondary 0.95 stable 3; Nemotron Cascade 3 and Glimmer; limit 12000 tokens.

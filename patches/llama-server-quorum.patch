@@ -1,0 +1,3623 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index d0054df..90b6743 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -2077,6 +2077,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
+     generation_prompt_text = applied.generation_prompt;
+     thinking_start         = std::move(applied.thinking_start_tag);
+     thinking_ends          = std::move(applied.thinking_end_tags);
++    answer_start           = std::move(applied.answer_start_tag);
+     media_marker_text      = params.media_marker;
+ 
+     parser_params.format            = applied.format;
+diff --git a/common/chat.h b/common/chat.h
+index be0049a..e482cd2 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -364,6 +364,7 @@ struct common_chat_params {
+     bool                                supports_thinking    = false;
+     std::string                         thinking_start_tag;  // e.g., "<think>"
+     std::vector<std::string>            thinking_end_tags;   // e.g., "</think>"
++    std::string                         answer_start_tag;    // text between the end of thinking and the answer, e.g., "<|start|>assistant to=user<|message|>", empty if none
+     std::vector<common_grammar_trigger> grammar_triggers;
+     std::vector<std::string>            preserved_tokens;
+     std::vector<std::string>            additional_stops;
+@@ -480,6 +481,7 @@ class common_chat_session {
+     const std::string &              generation_prompt()  const { return generation_prompt_text; }
+     const std::string &              thinking_start_tag() const { return thinking_start; }
+     const std::vector<std::string> & thinking_end_tags()  const { return thinking_ends; }
++    const std::string &              answer_start_tag()   const { return answer_start; }
+     const std::vector<std::string> & additional_stops()   const { return stops; }
+ 
+     const common_chat_msg_delimiters & message_delimiters() const { return delimiters; }
+@@ -502,6 +504,7 @@ class common_chat_session {
+     std::string                         generation_prompt_text;
+     std::string                         thinking_start;
+     std::vector<std::string>            thinking_ends;
++    std::string                         answer_start;
+     std::string                         media_marker_text;
+ 
+     common_chat_parser_params  parser_params;
+diff --git a/common/common.h b/common/common.h
+index 274c3a8..53cc291 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -306,6 +306,7 @@ struct common_params_sampling {
+     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
+     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
+     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
++    bool                      reasoning_active  = false;       // the prompt already ends inside the reasoning block, do not wait for the start tag
+ 
+     bool backend_sampling = false;
+ 
+diff --git a/common/parsers/cohere2moe.cpp b/common/parsers/cohere2moe.cpp
+index 59f0e23..fea2b87 100644
+--- a/common/parsers/cohere2moe.cpp
++++ b/common/parsers/cohere2moe.cpp
+@@ -54,6 +54,7 @@ common_chat_params cohere2moe_dialect::init(
+     data.supports_thinking  = true;
+     data.thinking_start_tag = THINK_START;
+     data.thinking_end_tags  = {THINK_END};
++    data.answer_start_tag   = TEXT_START;
+     data.preserved_tokens   = {
+         TURN_START, TURN_END, CHATBOT, USER, SYSTEM,
+         THINK_START, THINK_END,
+diff --git a/common/parsers/gpt-oss.cpp b/common/parsers/gpt-oss.cpp
+index 40ab3b7..85eefcc 100644
+--- a/common/parsers/gpt-oss.cpp
++++ b/common/parsers/gpt-oss.cpp
+@@ -57,6 +57,7 @@ common_chat_params gpt_oss_dialect::init(
+ 
+     data.thinking_start_tag = "<|channel|>analysis<|message|>";
+     data.thinking_end_tags  = {"<|end|>"};
++    data.answer_start_tag   = "<|start|>assistant<|channel|>final<|message|>";
+ 
+     // These special tokens are required to parse properly
+     data.preserved_tokens = {
+diff --git a/common/parsers/harmony-xml.cpp b/common/parsers/harmony-xml.cpp
+index f226575..d8cbcac 100644
+--- a/common/parsers/harmony-xml.cpp
++++ b/common/parsers/harmony-xml.cpp
+@@ -30,6 +30,7 @@ common_chat_params harmony_xml_dialect::init(
+ 
+     data.thinking_start_tag = "<|channel|>analysis<|message|>";
+     data.thinking_end_tags  = {"<|end|>"};
++    data.answer_start_tag   = "<|start|>assistant<|channel|>final<|message|>";
+ 
+     // EOG text must reach the parser: an XML call has no closing tag of its own
+     static const std::vector<std::string> EOG = {
+diff --git a/common/parsers/inkling.cpp b/common/parsers/inkling.cpp
+index 6c09510..8a54f4a 100644
+--- a/common/parsers/inkling.cpp
++++ b/common/parsers/inkling.cpp
+@@ -99,6 +99,7 @@ common_chat_params inkling_dialect::init(
+ 
+     data.thinking_start_tag = THINK;
+     data.thinking_end_tags  = { END };
++    data.answer_start_tag   = HEADER + TEXT;
+ 
+     data.message_delimiters = {
+         { COMMON_CHAT_ROLE_ASSISTANT, HEADER               },
+diff --git a/common/parsers/kimi-k3.cpp b/common/parsers/kimi-k3.cpp
+index 1977f90..e1eeaab 100644
+--- a/common/parsers/kimi-k3.cpp
++++ b/common/parsers/kimi-k3.cpp
+@@ -51,6 +51,7 @@ common_chat_params kimi_k3_dialect::init(
+ 
+     data.thinking_start_tag = THINK_START;
+     data.thinking_end_tags  = { THINK_END };
++    data.answer_start_tag   = RESP_START;
+ 
+     // per-role message-start delimiters. user/assistant messages only have the role
+     // attribute, so the full opener is used. system and tool messages have more
+diff --git a/common/parsers/llm-jp-harmony.cpp b/common/parsers/llm-jp-harmony.cpp
+index a0ae91f..1c7cb6c 100644
+--- a/common/parsers/llm-jp-harmony.cpp
++++ b/common/parsers/llm-jp-harmony.cpp
+@@ -60,6 +60,7 @@ common_chat_params llm_jp_harmony_dialect::init(
+ 
+     data.thinking_start_tag = "<|channel|>analysis<|message|>";
+     data.thinking_end_tags  = {"<|end|>"};
++    data.answer_start_tag   = "<|start|>assistant<|channel|>final<|message|>";
+ 
+     // These special tokens are required to parse properly
+     data.preserved_tokens = {
+diff --git a/common/parsers/muse.cpp b/common/parsers/muse.cpp
+index cf6d5b3..9630592 100644
+--- a/common/parsers/muse.cpp
++++ b/common/parsers/muse.cpp
+@@ -54,6 +54,7 @@ common_chat_params muse_dialect::init(
+ 
+     data.thinking_start_tag = "<|start|>assistant to=self<|message|>";
+     data.thinking_end_tags  = {"<|eom|>"};
++    data.answer_start_tag   = "<|start|>assistant to=user<|message|>";
+ 
+     data.preserved_tokens = {
+         "<|start|>", "<|message|>", "<|eom|>",
+diff --git a/common/parsers/olala.cpp b/common/parsers/olala.cpp
+index 17f665c..071868f 100644
+--- a/common/parsers/olala.cpp
++++ b/common/parsers/olala.cpp
+@@ -30,6 +30,7 @@ common_chat_params olala_dialect::init(
+ 
+     data.thinking_start_tag = "<|channel_start|>analysis<|content|>";
+     data.thinking_end_tags  = { "<|channel_end|>" };
++    data.answer_start_tag   = "<|channel_start|>final<|content|>";
+ 
+     data.preserved_tokens = {
+         "<|im_start|>", "<|im_end|>", "<|channel_start|>", "<|channel_end|>", "<|content|>",
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 6278ec2..c5feb44 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -327,15 +327,18 @@ struct common_sampler * common_sampler_init(
+     }
+ 
+     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
+-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
++    if ((!params.reasoning_budget_start.empty() || params.reasoning_active) && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+         rbudget = common_reasoning_budget_init(
+             vocab,
+             {params.reasoning_budget_start},
+             params.reasoning_budget_end,
+             params.reasoning_budget_forced,
+-            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
++            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens,
++            params.reasoning_active ? REASONING_BUDGET_COUNTING : REASONING_BUDGET_IDLE);
+ 
+-        for (const auto & token : prefill_tokens) {
++        // an active block starts after the prompt, the prefill is not part of it
++        const auto & start_tokens = params.reasoning_active ? std::vector<llama_token>() : prefill_tokens;
++        for (const auto & token : start_tokens) {
+             llama_sampler_accept(rbudget, token);
+             LOG_DBG("%s: reasoning-budget accepted prefill token (%d)\n", __func__, token);
+         }
+@@ -898,6 +901,10 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
+     return common_reasoning_budget_force(gsmpl->rbudget);
+ }
+ 
++common_reasoning_budget_state common_sampler_reasoning_budget_state(const struct common_sampler * gsmpl) {
++    return gsmpl ? common_reasoning_budget_get_state(gsmpl->rbudget) : REASONING_BUDGET_IDLE;
++}
++
+ // helpers
+ 
+ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
+diff --git a/common/sampling.h b/common/sampling.h
+index a707eae..711df5b 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -3,6 +3,7 @@
+ #include "llama.h"
+ 
+ #include "common.h"
++#include "reasoning-budget.h"
+ 
+ #include <string>
+ #include <vector>
+@@ -96,6 +97,9 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+ // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+ 
++// state of the reasoning budget sampler, IDLE if there is none
++common_reasoning_budget_state common_sampler_reasoning_budget_state(const struct common_sampler * gsmpl);
++
+ // helpers
+ 
+ // access the internal list of current candidate tokens
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index cb00a9f..c00b401 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -340,6 +340,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
+ 
+             cell_src.seq_id.insert(seq_id_dst);
+             tail_dst.tail = tail_src.tail;
++
++            // a rollback that is still pending belongs to the state, without it the copy would start from the newest snapshot
++            set_rs_idx(seq_id_dst, rs_idx.empty() ? 0 : rs_idx[seq_id_src]);
+         }
+     }
+ }
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index c23ed02..1751430 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -10126,6 +10126,86 @@ static void test_chat_session() {
+     }
+ }
+ 
++// Intent: the end tag of the reasoning, the answer header and an answer give the reasoning and the answer in separate fields.
++// Constraints: this is the text that parallel reasoning feeds to a model to end its reasoning.
++// Boundary conditions: templates without a header have an empty tag; the part of the start tag that the generation prompt already has is left out.
++static void test_answer_start_tag() {
++    LOG_DBG("%s\n", __func__);
++
++    struct test_case {
++        std::string              path;
++        bool                     has_header;
++        std::vector<std::string> specials;
++        std::string              prefix = ""; // written by the model before the start tag
++    };
++
++    const std::vector<std::string> muse_specials    = { "<|start|>", "<|message|>", "<|eom|>" };
++    const std::vector<std::string> harmony_specials = { "<|start|>", "<|end|>", "<|message|>", "<|channel|>", "<|constrain|>", "<|return|>", "<|call|>" };
++    const std::vector<std::string> olala_specials   = { "<|im_start|>", "<|channel_start|>", "<|channel_end|>", "<|content|>" };
++    const std::vector<std::string> inkling_specials = { "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", "<|end_message|>" };
++
++    const std::vector<test_case> cases = {
++        { "models/templates/Qwen-Qwen3-0.6B.jinja",                  false, {} },
++        { "models/templates/Qwen4-35B-A3B.jinja",                    false, {} },
++        { "models/templates/muse-glimmer.jinja",                     true,  muse_specials },
++        { "models/templates/muse-glimmer-1.5.jinja",                 true,  muse_specials },
++        { "models/templates/muse-spark.jinja",                       true,  muse_specials },
++        { "models/templates/openai-gpt-oss-120b.jinja",              true,  harmony_specials },
++        { "models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja",    true,  {} },
++        { "models/templates/OVHaiLLM-Olala-v1.0-mini.jinja",         true,  olala_specials },
++        { "models/templates/thinkingmachines-Inkling.jinja",         true,  inkling_specials },
++        { "models/templates/thinkingmachines-Inkling-2-Small.jinja", true,  inkling_specials, "<|message_model|>" },
++        { "models/templates/Kimi-K3.jinja",                          true,  {} },
++        { "models/templates/Cohere2MoE.jinja",                       true,  {} },
++    };
++
++    for (const auto & tc : cases) {
++        auto tmpls = read_templates(tc.path);
++
++        common_peg_tokens specials;
++        for (size_t i = 0; i < tc.specials.size(); ++i) {
++            const llama_token id = FAKE_TEXT_TOKEN + 1 + (llama_token) i;
++            specials.ids.emplace(tc.specials[i], id);
++            specials.tokens.emplace(id, common_peg_token{ tc.specials[i], LLAMA_TOKEN_ATTR_CONTROL });
++        }
++        common_chat_templates_set_specials(tmpls.get(), specials);
++
++        common_chat_templates_inputs inputs;
++        inputs.messages         = { message_user };
++        inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
++        inputs.enable_thinking  = true;
++
++        const auto to_input = [&](const std::string & text) {
++            return tc.specials.empty() ? common_chat_input(text) : fake_input(fake_tokenize(specials, text));
++        };
++
++        common_chat_session_params params;
++        params.tokenize = to_input;
++        common_chat_session session(tmpls.get(), nullptr, inputs, params);
++        assert_equals(tc.has_header, !session.answer_start_tag().empty());
++
++        std::string start = session.thinking_start_tag();
++        const std::string & prompt = session.generation_prompt();
++        if (prompt.rfind(start) != std::string::npos) {
++            start.clear();
++        }
++        for (size_t n = std::min(start.size(), prompt.size()); n > 0; --n) {
++            if (string_ends_with(prompt, start.substr(0, n))) {
++                start = start.substr(n);
++                break;
++            }
++        }
++
++        const std::string text = tc.prefix + start + "I'm thinking" + session.thinking_end_tags().at(0) + session.answer_start_tag() + "42";
++        LOG_DBG("  %s: '%s'\n", tc.path.c_str(), text.c_str());
++
++        session.feed(to_input(text));
++        session.finish();
++        assert_equals(std::string("I'm thinking"), session.msg().reasoning_content);
++        assert_equals(std::string("42"), session.msg().content);
++    }
++}
++
+ // Qwen4 writes "<think>" + reasoning + "</think>" + content with no separators
+ static void test_qwen4_chat_session() {
+     LOG_DBG("%s\n", __func__);
+@@ -10544,6 +10624,7 @@ int main(int argc, char ** argv) {
+         test_tool_choice_prompt_hints();
+         test_chat_session();
+         test_qwen4_chat_session();
++        test_answer_start_tag();
+         test_chat_json_depth();
+         test_reasoning_budget_tokens_per_request();
+         test_reasoning_budget_message_per_request();
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index 3f6f175..d3190aa 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -3,6 +3,7 @@
+ #include "../tools/server/server-chat.h"
+ #include "../tools/server/server-common.h"
+ #include "../tools/server/server-decision.h"
++#include "../tools/server/server-parallel.h"
+ #include "../tools/server/server-queue.h"
+ #include "../tools/server/server-realtime.h"
+ #include "../tools/server/server-schema.h"
+@@ -2387,6 +2388,597 @@ static void test_server_slot_sched_paused(testing & t) {
+     });
+ }
+ 
++//
++// parallel reasoning
++//
++
++static void test_parallel_normalize(testing & t) {
++    const auto eq = [&](const std::string & expected, const std::string & answer) {
++        t.assert_equal(answer, expected, server_parallel_normalize(answer));
++    };
++    eq("",                "");
++    eq("",                " $ $ . ");
++    eq("1024",            " $1,024$ ");
++    eq("1024",            "1{,}024.");
++    eq("1234567",         "1,234,567");
++    eq("(1,2)",           "(1, 2)");
++    eq("1,2345",          "1,2345");
++    eq("-1234.5",         "-1,234.5");
++    eq("1/2",             "\\tfrac12");
++    eq("1/4",             "1/4");
++    eq("1/4",             "\\frac{1}{4}");
++    eq("1/4",             "$\\dfrac{1}{4}$");
++    eq("-a/b",            "-\\frac{a}{b}");
++    eq("\\frac{1}{4}x",   "\\frac{1}{4}x");
++    eq("\\frac{x+1}{4}",  "\\dfrac{x + 1}{4}");
++    eq("\\frac{1}",       "\\frac{1}");
++    eq("(1)",             "\\left(1\\right)");
++    eq("\\leftarrow",     "\\leftarrow");
++    eq("3.5",             "3.5");
++
++    // different answers stay different
++    eq("1 1/2",           "1 1/2");
++    eq("1 1/2",           "1\\frac{1}{2}");
++    eq("11/2",            "11/2");
++    eq("1 2",             "1  2");
++    eq("1 2",             "1\\text{ 2}");
++    eq("12",              "12");
++    eq("\\{1,100\\}",     "\\{1, 100\\}");
++    eq("\\{1100\\}",      "\\{1100\\}");
++    eq("1100",            "1,100");
++    eq("(1,100)",         "(1,100)");
++
++    // choices
++    eq("A",               "A");
++    eq("A",               "(A)");
++    eq("A",               "\\text{A}");
++    eq("A",               "\\textbf{(A)}.");
++    eq("B",               "\\left( \\text{B} \\right)");
++    eq("(AB)",            "(AB)");
++    eq("5cm",             "5 \\text{ cm}");
++    eq("\\text{A",        "\\text{A");
++
++    // a variable in front of the value
++    eq("5",               "5");
++    eq("5",               "x = 5");
++    eq("1/4",             "x=\\dfrac{1}{4}");
++    eq("x=1,y=2",         "x = 1, y = 2");
++    eq("x=",              "x=");
++}
++
++static void test_parallel_init(testing & t) {
++    // one token per character
++    const auto tokenize = [](const std::string & text) { return std::vector<llama_token>(text.begin(), text.end()); };
++    const auto make = [&]() {
++        server_parallel_request res;
++        res.is_supported  = true;
++        res.n_slots       = 4;
++        res.is_kv_unified = true;
++        res.tokenize      = tokenize;
++        res.detokenize    = [](const std::vector<llama_token> & tokens) { return std::string(tokens.begin(), tokens.end()); };
++        return res;
++    };
++    const auto make_sampling = [&]() {
++        common_params_sampling res;
++        res.reasoning_budget_start = tokenize("<t>");
++        res.reasoning_budget_end   = { tokenize("</t>") };
++        return res;
++    };
++    const auto error = [](const server_parallel_params & params, common_params_sampling sampling, const server_parallel_request & request) {
++        auto parallel = params;
++        try {
++            server_parallel_init(parallel, sampling, request);
++        } catch (const std::invalid_argument & e) {
++            return std::string(e.what());
++        }
++        return std::string();
++    };
++    server_parallel_params params;
++    params.n = 3;
++
++    t.test("tags of the template", [&](testing & t) {
++        auto request = make();
++        request.thinking_start = "<think>";
++        request.thinking_end   = "\n</think>";
++        auto parallel = params;
++        auto sampling = make_sampling();
++        server_parallel_init(parallel, sampling, request);
++        t.assert_true("probe",   parallel.tokens_probe == tokenize("\n</think>\n\n**Final Answer:** \\boxed"));
++        t.assert_true("forced",  sampling.reasoning_budget_forced == tokenize("\n</think>"));
++        t.assert_true("control", sampling.reasoning_control);
++
++        request.generation_prompt = "<think>\n\n</think>\n\n";
++        t.assert_true("closed by the template", !error(params, make_sampling(), request).empty());
++        request.generation_prompt += "<think>";
++        t.assert_true("open again", error(params, make_sampling(), request).empty());
++    });
++    t.test("tags of the client if the template has none", [&](testing & t) {
++        auto request = make();
++        request.generation_prompt = "assistant:";
++        request.prompt = tokenize("a<t>b");
++        auto parallel = params;
++        auto sampling = make_sampling();
++        server_parallel_init(parallel, sampling, request);
++        t.assert_true("probe", parallel.tokens_probe == tokenize("\n</t>\n\n**Final Answer:** \\boxed"));
++        t.assert_true("the prompt ends inside of the block", sampling.reasoning_active);
++
++        request.prompt = tokenize("a<t>b</t>");
++        server_parallel_init(parallel, sampling, request);
++        t.assert_true("the block is closed", !sampling.reasoning_active);
++    });
++    t.test("no tags", [&](testing & t) {
++        t.assert_true("an error without probe_prompt", !error(params, {}, make()).empty());
++        auto parallel = params;
++        parallel.probe_prompt = "A: ";
++        common_params_sampling sampling;
++        server_parallel_init(parallel, sampling, make());
++        t.assert_true("active", sampling.reasoning_active);
++        t.assert_true("the probe text ends the reasoning", sampling.reasoning_budget_forced == tokenize("A: "));
++    });
++    t.test("a reasoning budget message is kept", [&](testing & t) {
++        auto parallel = params;
++        auto sampling = make_sampling();
++        sampling.reasoning_budget_forced = tokenize("stop</t>");
++        server_parallel_init(parallel, sampling, make());
++        t.assert_true("forced", sampling.reasoning_budget_forced == tokenize("stop</t>"));
++    });
++    t.test("requests that cannot run", [&](testing & t) {
++        const auto check = [&](const std::string & msg, void (*change)(server_parallel_request &)) {
++            auto request = make();
++            change(request);
++            t.assert_true(msg, error(params, make_sampling(), request).find(msg) != std::string::npos);
++        };
++        t.assert_equal("valid", std::string(), error(params, make_sampling(), make()));
++        check("endpoints",     [](server_parallel_request & r) { r.is_supported   = false; });
++        check("n > 1",         [](server_parallel_request & r) { r.n_cmpl         = 2; });
++        check("one prompt",    [](server_parallel_request & r) { r.has_one_prompt = false; });
++        check("tools",         [](server_parallel_request & r) { r.has_tools      = true; });
++        check("4 slots",       [](server_parallel_request & r) { r.n_slots        = 3; });
++        check("unified",       [](server_parallel_request & r) { r.is_kv_unified  = false; });
++        check("context-shift", [](server_parallel_request & r) { r.has_ctx_shift  = true; });
++
++        auto long_probe = params;
++        long_probe.probe_prompt = std::string(300, 'a');
++        t.assert_true("long probe", error(long_probe, make_sampling(), make()).find("256") != std::string::npos);
++
++        auto broken = make();
++        broken.is_supported = false;
++        t.assert_equal("a request without a group is not checked", std::string(), error({}, make_sampling(), broken));
++    });
++}
++
++static void test_parallel_prompts(testing & t) {
++    t.test("template tags", [](testing & t) {
++        const auto res = server_parallel_make_prompts("</think>", "", "");
++        t.assert_equal("probe", std::string("\n</think>\n\n**Final Answer:** \\boxed"), res.probe);
++        t.assert_equal("final", std::string("\n\n**Final Answer:** \\boxed"), res.final);
++        t.assert_equal("close", std::string("\n</think>"), res.close);
++        t.assert_true("braces", res.answer == SERVER_PARALLEL_ANSWER_BRACES);
++    });
++    t.test("the line break of the tag is not doubled", [](testing & t) {
++        t.assert_equal(std::string("\n</think>"), server_parallel_make_prompts("\n</think>", "", "").close);
++    });
++    t.test("answer header", [](testing & t) {
++        const auto res = server_parallel_make_prompts("<|eom|>", "<|start|>assistant to=user<|message|>", "");
++        t.assert_equal("probe", std::string("<|eom|><|start|>assistant to=user<|message|>**Final Answer:** \\boxed"), res.probe);
++        t.assert_equal("close", std::string("<|eom|>"), res.close);
++    });
++    t.test("user text", [](testing & t) {
++        const auto res = server_parallel_make_prompts("\n</think>", "", "</think>Answer: ");
++        t.assert_equal("probe", std::string("</think>Answer: "), res.probe);
++        t.assert_equal("final", std::string("Answer: "), res.final);
++        t.assert_true("line", res.answer == SERVER_PARALLEL_ANSWER_LINE);
++    });
++    t.test("user text with braces", [](testing & t) {
++        const auto at_end = server_parallel_make_prompts("</think>", "", "</think>\\boxed{");
++        t.assert_equal("the model writes the brace", std::string("</think>\\boxed"), at_end.probe);
++        t.assert_equal("final", std::string("\\boxed"), at_end.final);
++        t.assert_true("braces", at_end.answer == SERVER_PARALLEL_ANSWER_BRACES);
++        const auto inside = server_parallel_make_prompts("</think>", "", "</think>\\boxed{x = ");
++        t.assert_equal("kept", std::string("</think>\\boxed{x = "), inside.probe);
++        t.assert_true("open brace", inside.answer == SERVER_PARALLEL_ANSWER_OPEN_BRACE);
++        const auto only = server_parallel_make_prompts("", "", "{");
++        t.assert_equal("a brace alone is kept", std::string("{"), only.probe);
++        t.assert_true("it is open", only.answer == SERVER_PARALLEL_ANSWER_OPEN_BRACE);
++    });
++    t.test("user text without tags", [](testing & t) {
++        const auto res = server_parallel_make_prompts("", "", "Answer: ");
++        t.assert_equal("probe", std::string("Answer: "), res.probe);
++        t.assert_equal("final", std::string("Answer: "), res.final);
++    });
++}
++
++static void test_parallel_probe(testing & t) {
++    t.test("tokens that end the answer count as one choice", [](testing & t) {
++        const std::vector<llama_token_data> probs = { { 0, 0.0f, 0.4f }, { 1, 0.0f, 0.35f }, { 2, 0.0f, 0.25f } };
++        const std::vector<bool> is_end = { false, true, true };
++        const auto end = server_parallel_pick(probs, is_end);
++        t.assert_equal("the ending tokens win together", 1, end.id);
++        t.assert_true("p of both", std::fabs(end.p - 0.6f) < 1e-6f);
++        t.assert_equal("greedy if no token can end the answer", 0, server_parallel_pick(probs, {}).id);
++        t.assert_equal("a stronger digit wins", 0, server_parallel_pick({ { 0, 0.0f, 0.7f }, { 1, 0.0f, 0.3f } }, is_end).id);
++        t.assert_equal("nothing to pick", LLAMA_TOKEN_NULL, server_parallel_pick({}, is_end).id);
++    });
++    t.test("a closing brace ends the answer only outside of nested braces", [](testing & t) {
++        server_parallel_probe probe({ 1 }, 8, SERVER_PARALLEL_ANSWER_OPEN_BRACE);
++        t.assert_true("empty answer", probe.ends_with_brace());
++        probe.on_added();
++        probe.on_sampled(3, "\\frac{1", 1.0f, false);
++        t.assert_true("nested", !probe.ends_with_brace());
++        probe.on_added();
++        probe.on_sampled(4, "}{2}", 1.0f, false);
++        t.assert_true("closed", probe.ends_with_brace());
++        t.assert_true("line answer", !server_parallel_probe({ 1 }, 8, SERVER_PARALLEL_ANSWER_LINE).ends_with_brace());
++    });
++    t.test("one token per step, then the answer until the closing brace", [](testing & t) {
++        server_parallel_probe probe({ 1, 2 }, 8, SERVER_PARALLEL_ANSWER_OPEN_BRACE);
++        t.assert_equal("first", 1, probe.next_token());
++        probe.on_added();
++        t.assert_true("no output for the first token", !probe.needs_output());
++        probe.on_sampled(9, "ignored", 0.1f, false);
++        t.assert_equal("second", 2, probe.next_token());
++        probe.on_added();
++        t.assert_true("output after the last token", probe.needs_output());
++        probe.on_sampled(3, "\\frac{1", 0.5f, false);
++        t.assert_equal("the sampled token is next", 3, probe.next_token());
++        probe.on_added();
++        probe.on_sampled(4, "}{2}} rest", 0.5f, false);
++        t.assert_true("done", probe.is_done());
++        t.assert_equal("answer", std::string("\\frac{1}{2}"), probe.answer());
++        t.assert_true("p", std::fabs(probe.p() - 0.25f) < 1e-6f);
++        t.assert_equal("n_tokens", 3, probe.n_tokens());
++        t.assert_equal("no more tokens", LLAMA_TOKEN_NULL, probe.next_token());
++    });
++    t.test("the model writes both braces", [](testing & t) {
++        server_parallel_probe probe({ 1 }, 8, SERVER_PARALLEL_ANSWER_BRACES);
++        t.assert_true("nothing to close yet", !probe.ends_with_brace());
++        probe.on_added();
++        probe.on_sampled(3, "{\\frac{1", 1.0f, false);
++        t.assert_true("nested", !probe.ends_with_brace());
++        probe.on_added();
++        probe.on_sampled(4, "}{2", 1.0f, false);
++        probe.on_added();
++        probe.on_sampled(5, "}}", 1.0f, false);
++        t.assert_true("done", probe.is_done());
++        t.assert_equal("answer", std::string("\\frac{1}{2}"), probe.answer());
++    });
++    t.test("the model writes no brace", [](testing & t) {
++        server_parallel_probe probe({ 1 }, 8, SERVER_PARALLEL_ANSWER_BRACES);
++        probe.on_added();
++        probe.on_sampled(3, " ", 1.0f, false);
++        t.assert_true("a space is allowed", !probe.is_done());
++        probe.on_added();
++        probe.on_sampled(4, "is D}", 1.0f, false);
++        t.assert_true("done", probe.is_done());
++        t.assert_equal("answer", std::string(), probe.answer());
++    });
++    t.test("no closing brace", [](testing & t) {
++        server_parallel_probe probe({ 1 }, 2, SERVER_PARALLEL_ANSWER_OPEN_BRACE);
++        for (int i = 0; i < 2; ++i) {
++            probe.on_added();
++            probe.on_sampled(5, "7", 1.0f, false);
++        }
++        t.assert_true("done", probe.is_done());
++        t.assert_equal("answer", std::string(), probe.answer());
++    });
++    t.test("end of generation in braces", [](testing & t) {
++        server_parallel_probe probe({ 1 }, 8, SERVER_PARALLEL_ANSWER_OPEN_BRACE);
++        probe.on_added();
++        probe.on_sampled(5, "", 1.0f, true);
++        t.assert_true("done", probe.is_done());
++        t.assert_equal("answer", std::string(), probe.answer());
++    });
++    t.test("line answer", [](testing & t) {
++        server_parallel_probe probe({ 1 }, 8, SERVER_PARALLEL_ANSWER_LINE);
++        probe.on_added();
++        probe.on_sampled(5, "\n", 1.0f, false);
++        t.assert_true("a line break before the answer does not end it", !probe.is_done());
++        probe.on_added();
++        probe.on_sampled(6, "42\nrest", 1.0f, false);
++        t.assert_equal("answer", std::string("\n42"), probe.answer());
++    });
++    t.test("line answer with end of generation", [](testing & t) {
++        server_parallel_probe probe({ 1 }, 8, SERVER_PARALLEL_ANSWER_LINE);
++        probe.on_added();
++        probe.on_sampled(5, "42", 1.0f, false);
++        probe.on_added();
++        probe.on_sampled(6, "", 1.0f, true);
++        t.assert_equal("answer", std::string("42"), probe.answer());
++    });
++    t.test("no tokens", [](testing & t) {
++        t.assert_true("done", server_parallel_probe({}, 8, SERVER_PARALLEL_ANSWER_OPEN_BRACE).is_done());
++    });
++}
++
++static void test_parallel_group(testing & t) {
++    const auto make = [](int32_t n, int32_t agree, int32_t stable, float p_min = 0.0f) {
++        server_parallel_params params;
++        params.n              = n;
++        params.agree          = agree;
++        params.stable         = stable;
++        params.p_min          = p_min;
++        params.probe_interval = 10;
++        return server_parallel_group(params);
++    };
++    const auto probe = [](server_parallel_group & group, int32_t chain, const std::string & answer, float p = 0.5f) {
++        group.on_probe_start(chain);
++        group.on_probe(chain, answer, p, 5);
++    };
++    const auto check = [](testing & t, const server_parallel_group & group, server_parallel_reason reason, int32_t winner, int32_t votes) {
++        const auto res = group.decide();
++        t.assert_equal("reason", std::string(server_parallel_reason_name(reason)), std::string(server_parallel_reason_name(res.reason)));
++        t.assert_equal("winner", winner, res.winner);
++        t.assert_equal("votes",  votes,  res.votes);
++    };
++
++    t.test("quorum needs stable answers, the most sure chain wins", [&](testing & t) {
++        auto group = make(3, 2, 2);
++        probe(group, 0, "7");
++        probe(group, 1, "7");
++        check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++        probe(group, 0, "$7$", 0.6f);
++        check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++        probe(group, 1, "7", 0.9f);
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 1, 2);
++    });
++    t.test("the answer is reported as the winner wrote it", [&](testing & t) {
++        auto group = make(2, 2, 1);
++        probe(group, 0, " 1,024 ", 0.9f);
++        t.assert_equal("undecided", std::string(), group.decide().answer);
++        probe(group, 1, "1024", 0.5f);
++        t.assert_equal("winner", std::string("1,024"), group.decide().answer);
++
++        auto none = make(1, 1, 1);
++        none.on_finished(0);
++        probe(none, 0, " ");
++        t.assert_equal("no votes", std::string(), none.decide().answer);
++    });
++    t.test("a changed or an empty answer starts the count again", [&](testing & t) {
++        auto group = make(2, 1, 2);
++        probe(group, 0, "7");
++        probe(group, 0, "8");
++        check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++        probe(group, 0, "");
++        probe(group, 0, "8");
++        check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++        probe(group, 0, "8");
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 0, 1);
++    });
++    t.test("p_min is only for running chains", [&](testing & t) {
++        auto group = make(2, 1, 1, 0.8f);
++        probe(group, 0, "7", 0.5f);
++        check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++        group.on_finished(0);
++        probe(group, 0, "7", 0.5f);
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 0, 1);
++    });
++    t.test("a finished chain votes with one probe", [&](testing & t) {
++        auto group = make(2, 2, 3);
++        group.on_finished(1);
++        t.assert_equal("the last probe is due at once", 1, group.next_probe());
++        probe(group, 1, "7");
++        t.assert_equal("only once", -1, group.next_probe());
++        group.on_finished(0);
++        probe(group, 0, "7", 0.1f);
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 1, 2);
++    });
++    t.test("majority waits for all chains, equal votes are decided by the probability", [&](testing & t) {
++        auto group = make(4, 3, 1);
++        const char * answers[] = { "1", "2", "1", "2" };
++        const float  ps[]      = { 0.2f, 0.4f, 0.9f, 0.5f };
++        for (int32_t i = 0; i < 4; ++i) {
++            check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++            group.on_finished(i);
++            check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++            probe(group, i, answers[i], ps[i]);
++        }
++        check(t, group, SERVER_PARALLEL_REASON_MAJORITY, 2, 2);
++    });
++    t.test("no answers: the first finished chain", [&](testing & t) {
++        auto group = make(3, 2, 1);
++        for (const int32_t i : { 2, 0, 1 }) {
++            group.on_finished(i);
++            probe(group, i, "");
++        }
++        check(t, group, SERVER_PARALLEL_REASON_FIRST_FINISHED, 2, 0);
++    });
++    t.test("a chain that stopped in its reasoning votes, another chain writes", [&](testing & t) {
++        auto group = make(3, 2, 1);
++        group.on_stopped(0);
++        t.assert_equal("the last probe is due at once", 0, group.next_probe());
++        probe(group, 0, "7", 0.9f);
++        check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++        probe(group, 1, "7", 0.1f);
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 1, 2);
++    });
++    t.test("stopped chains wait for a chain that can write", [&](testing & t) {
++        auto group = make(3, 2, 1);
++        for (const int32_t i : { 0, 1 }) {
++            group.on_stopped(i);
++            probe(group, i, "7", 0.9f);
++        }
++        check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++        t.test("it agrees", [&](testing & t) {
++            auto g = group;
++            g.on_finished(2);
++            probe(g, 2, "7", 0.1f);
++            check(t, g, SERVER_PARALLEL_REASON_QUORUM, 2, 3);
++        });
++        t.test("it does not agree", [&](testing & t) {
++            auto g = group;
++            g.on_finished(2);
++            probe(g, 2, "8", 0.9f);
++            check(t, g, SERVER_PARALLEL_REASON_QUORUM, 0, 2);
++        });
++        t.test("it hits a limit", [&](testing & t) {
++            auto g = group;
++            g.on_limit(2);
++            check(t, g, SERVER_PARALLEL_REASON_QUORUM, 0, 2);
++        });
++    });
++    t.test("no answers: a finished chain goes before a stopped one", [&](testing & t) {
++        auto group = make(2, 2, 1);
++        group.on_stopped(0);
++        probe(group, 0, "");
++        group.on_finished(1);
++        probe(group, 1, "");
++        check(t, group, SERVER_PARALLEL_REASON_FIRST_FINISHED, 1, 0);
++    });
++    t.test("a canceled probe runs again, the last answer stays", [&](testing & t) {
++        auto group = make(2, 1, 2);
++        probe(group, 0, "7");
++        group.on_probe_start(0);
++        group.on_probe_canceled(0, 3);
++        t.assert_equal("due at once", 0, group.next_probe());
++        t.assert_equal("tokens", (int64_t) 8, group.result().tokens_total);
++        group.on_probe_canceled(0, 3); // no probe
++        t.assert_equal("no effect without a probe", (int64_t) 8, group.result().tokens_total);
++        probe(group, 0, "7");
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 0, 1);
++
++        group.on_finished(1);
++        group.on_probe_start(1);
++        group.on_probe_canceled(1, 1);
++        t.assert_equal("also the last probe", 1, group.next_probe());
++    });
++    t.test("limit", [&](testing & t) {
++        auto group = make(2, 2, 1);
++        probe(group, 1, "7");
++        group.on_limit(0);
++        check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++        group.on_limit(1);
++        check(t, group, SERVER_PARALLEL_REASON_LIMIT, 1, 1);
++    });
++    t.test("a chain that hit a limit votes but does not win", [&](testing & t) {
++        auto group = make(2, 2, 1);
++        probe(group, 0, "7", 0.9f);
++        group.on_limit(0);
++        probe(group, 1, "7", 0.1f);
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 1, 2);
++    });
++    t.test("a dropped chain votes but does not win", [&](testing & t) {
++        auto group = make(2, 2, 1);
++        probe(group, 0, "7", 0.9f);
++        group.on_dropped(0);
++        probe(group, 1, "7", 0.1f);
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 1, 2);
++        group.on_dropped(1);
++        check(t, group, SERVER_PARALLEL_REASON_NONE, -1, 0);
++    });
++    t.test("the probe of a dropped chain is ignored, the chain keeps its last answer", [&](testing & t) {
++        auto group = make(2, 2, 1);
++        probe(group, 0, "7");
++        group.on_probe_start(0);
++        group.on_dropped(0);
++        group.on_probe(0, "8", 1.0f, 5);
++        probe(group, 1, "7");
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 1, 2);
++    });
++    t.test("probe order", [&](testing & t) {
++        auto group = make(3, 2, 1);
++        t.assert_equal("nothing is due", -1, group.next_probe());
++        group.on_tokens(0, 9, true);
++        group.on_tokens(1, 50, false);
++        t.assert_equal("not enough reasoning tokens", -1, group.next_probe());
++        group.on_tokens(0, 1, true);
++        group.on_tokens(1, 11, true);
++        t.assert_equal("the longest wait first", 1, group.next_probe());
++        group.on_probe_start(1);
++        t.assert_equal("one probe per chain", 0, group.next_probe());
++        group.on_finished(1);
++        t.assert_equal("the running probe of a chain that finished is not its last one", 0, group.next_probe());
++        group.on_probe(1, "7", 1.0f, 5);
++        t.assert_equal("finished chains first", 1, group.next_probe());
++    });
++    t.test("weakest", [&](testing & t) {
++        auto group = make(3, 2, 1);
++        probe(group, 0, "7", 0.9f);
++        probe(group, 1, "8", 0.2f);
++        t.assert_equal("no answer", 2, group.weakest());
++        group.on_dropped(2);
++        t.assert_equal("least sure", 1, group.weakest());
++        group.on_finished(1);
++        t.assert_equal("only running chains", 0, group.weakest());
++        group.on_dropped(1);
++        t.assert_equal("never the last one", -1, group.weakest());
++    });
++    t.test("weakest: chains that cannot write go first", [&](testing & t) {
++        auto group = make(3, 2, 1);
++        probe(group, 2, "7", 0.1f);
++        group.on_stopped(0);
++        probe(group, 0, "7", 0.9f);
++        group.on_limit(1);
++        t.assert_equal("no answer", 1, group.weakest());
++        group.on_dropped(1);
++        t.assert_equal("with an answer", 0, group.weakest());
++        group.on_dropped(0);
++        t.assert_equal("never the last writer", -1, group.weakest());
++        check(t, group, SERVER_PARALLEL_REASON_QUORUM, 2, 2);
++    });
++    t.test("counters and the fixed decision", [&](testing & t) {
++        auto group = make(2, 1, 1);
++        group.on_tokens(0, 3, true);
++        group.on_tokens(7, 3, true); // no such chain
++        probe(group, 0, "7");
++        t.assert_true("not decided", !group.is_decided());
++        group.on_decided({});
++        t.assert_true("a verdict without a winner is ignored", !group.is_decided());
++        group.on_decided(group.decide());
++        group.on_tokens(0, 2, false);
++        const auto res = group.result();
++        t.assert_equal("winner",       0,           res.winner);
++        t.assert_equal("answer",       std::string("7"), res.answer);
++        t.assert_equal("n_chains",     2,           res.n_chains);
++        t.assert_equal("n_probes",     1,           res.n_probes);
++        t.assert_equal("tokens_total", (int64_t) 10, res.tokens_total);
++    });
++}
++
++static void test_parallel_schema(testing & t) {
++    const auto eval = [](const std::string & value, int32_t n_parallel = 8) {
++        common_params params;
++        params.n_parallel = n_parallel;
++        return server_schema::eval_llama_cmpl_schema(nullptr, params, {}, json::parse("{\"parallel_reasoning\": " + value + "}")).parallel;
++    };
++    const auto fails = [&](const std::string & value, int32_t n_parallel = 8) {
++        try {
++            eval(value, n_parallel);
++        } catch (const std::exception &) {
++            return true;
++        }
++        return false;
++    };
++
++    const auto def = eval("{}");
++    t.assert_equal("n",              4,   def.n);
++    t.assert_equal("probe_interval", 256, def.probe_interval);
++    t.assert_equal("probe_tokens",   48,  def.probe_tokens);
++    t.assert_equal("agree",          2,   def.agree);
++    t.assert_equal("stable",         2,   def.stable);
++    t.assert_equal("p_min",          0.8f, def.p_min);
++
++    t.assert_equal("one slot is for the probes", 3, eval("{}", 4).n);
++    t.assert_equal("smallest server",            2, eval("{\"n\": null}", 3).n);
++    t.assert_true("too few slots",               fails("{}", 2));
++    t.assert_true("one slot",                    fails("{\"n\": null}", 1));
++    t.assert_true("n = 1 is off on any server",  !eval("{\"n\": 1}", 1).enabled());
++
++    t.assert_true("off by default",  !server_schema::eval_llama_cmpl_schema(nullptr, {}, {}, json::object()).parallel.enabled());
++    t.assert_true("null is off",     !eval("null").enabled());
++    t.assert_true("false is off",    !eval("false").enabled());
++    t.assert_true("n = 1 is off",    !eval("{\"n\": 1}").enabled());
++
++    const auto set = eval("{\"n\": 3, \"agree\": 3, \"p_min\": 0.5, \"probe_prompt\": \"A: \"}");
++    t.assert_equal("set n",            3,                  set.n);
++    t.assert_equal("set agree",        3,                  set.agree);
++    t.assert_equal("set p_min",        0.5f,               set.p_min);
++    t.assert_equal("set probe_prompt", std::string("A: "), set.probe_prompt);
++
++    for (const char * value : { "4", "true", "[]", "{\"n\": 0}", "{\"n\": \"x\"}", "{\"agree\": 5}", "{\"agree\": 0}", "{\"p_min\": 2}", "{\"probe_interval\": 0}", "{\"probe_tokens\": 0}", "{\"stable\": 0}", "{\"probe_prompt\": 1}" }) {
++        t.assert_true(std::string("invalid: ") + value, fails(value));
++    }
++}
++
+ int main(int argc, char ** argv) {
+     testing t;
+ 
+@@ -2434,6 +3026,12 @@ int main(int argc, char ** argv) {
+     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
+     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
+     t.test("responses_time_limit",            test_responses_time_limit);
++    t.test("parallel_normalize",              test_parallel_normalize);
++    t.test("parallel_prompts",                test_parallel_prompts);
++    t.test("parallel_init",                   test_parallel_init);
++    t.test("parallel_probe",                  test_parallel_probe);
++    t.test("parallel_group",                  test_parallel_group);
++    t.test("parallel_schema",                 test_parallel_schema);
+ 
+     return t.summary();
+ }
+diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
+index 631ef6c..9695fde 100644
+--- a/tools/server/CMakeLists.txt
++++ b/tools/server/CMakeLists.txt
+@@ -31,6 +31,8 @@ add_library(${TARGET} STATIC
+     server-schema.h
+     server-slot-sched.cpp
+     server-slot-sched.h
++    server-parallel.cpp
++    server-parallel.h
+ )
+ 
+ if (BUILD_SHARED_LIBS)
+diff --git a/tools/server/README-dev.md b/tools/server/README-dev.md
+index 4629cf8..b1e69f2 100644
+--- a/tools/server/README-dev.md
++++ b/tools/server/README-dev.md
+@@ -118,6 +118,17 @@ Here is an example trace of an API request for text completion:
+ - As the response is stateless, `server_res_generator` calls `response->update()` to update the response with the current state.
+ - `server_res_generator` then calls `response->to_json()` and passes the response to the HTTP layer.
+ 
++### Parallel reasoning
++
++A request with `parallel_reasoning` runs as a group of slots: one per chain and one or more for probes. The rules (which requests are valid, when to probe, who votes, who wins) are in `server-parallel.h`, which makes no llama calls. `server_context` owns the slots and the memory:
++
++- The request becomes a parent task with `n - 1` child tasks and one task that only holds a probe slot. They are launched together like `n_cmpl` tasks, so the chains share the prompt cells.
++- A chain is in `SLOT_STATE_GENERATING`. When its reasoning ends or it hits a limit, it goes to `SLOT_STATE_PARKED` and keeps its cells until the group has a winner.
++- A probe slot is in `SLOT_STATE_PARKED` when it is free. `fork_probe()` copies the sequence of a chain and moves it to `SLOT_STATE_PROBING`, where each batch gets one token of the probe. The fork shares the cells of the chain, so a chain and its probe must be removed together.
++- `update_parallel_groups()` runs before the batch is filled. It is the only place where a group moves on: it stops chains if the memory is almost full, asks for the decision and starts new probes. The exceptions are in `cancel_extra_probes()`, when another task needs a borrowed probe slot, and in `fail_newest_parallel_group()`, when a decode finds no cells and no request can be paused.
++- With a winner, the parent task moves to the slot of the winner, the other slots are released, and the budget sampler ends the reasoning (`common_sampler_reasoning_budget_force()`). From there on the winner is a normal request.
++- Nothing is sent to the client before the decision, and the prompt cache only keeps the slot of the winner.
++
+ ### Resumable streaming (SSE replay buffer)
+ 
+ By default a streaming generation is bound to its HTTP socket: when the socket drops (refresh, tab close, mobile background, transient network) the generation aborts and the live stream is lost. This feature keeps the generation running server side and lets a client reattach.
+diff --git a/tools/server/README.md b/tools/server/README.md
+index f219334..b6c3ceb 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -594,6 +594,8 @@ By default, this value is set to `0`, meaning no tokens are kept. Use `-1` to re
+ 
+ `n_cmpl`: Number of completions to generate from the current prompt. If input has multiple prompts, the output will have N prompts times `n_cmpl` entries.
+ 
++`parallel_reasoning`: Run several reasoning chains and stop as soon as enough of them agree, see [Parallel reasoning](#post-v1chatcompletions-openai-compatible-chat-completions-api). For a raw prompt, set `reasoning_budget_start_tag` and `reasoning_budget_end_tag`, or `probe_prompt`. Default: off.
++
+ `n_cache_reuse`: Min chunk size to attempt reusing from the cache via KV shifting. For more info, see `--cache-reuse` arg. Default: `0`, which is disabled.
+ 
+ `stream`: Allows receiving each predicted token in real-time instead of waiting for the completion to finish (uses a different response format). To enable this, set to `true`.
+@@ -1549,6 +1551,8 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
+ 
+ `reasoning_control`: Arms realtime reasoning control for this completion so it can be ended early via `/v1/chat/completions/control`. Defaults to `false`.
+ 
++`parallel_reasoning`: Run several reasoning chains for this request and stop as soon as enough of them agree. See *Parallel reasoning* below. Default: off.
++
+ `parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
+ 
+ For multimodal input (typed content, `messages[i].content[j]`):
+@@ -1665,6 +1669,67 @@ The server supports parsing and returning reasoning via the `reasoning_content`
+ 
+ Reasoning input (preserve reasoning in history) is also supported by some specific templates. For more details, please refer to [PR#18994](https://github.com/ggml-org/llama.cpp/pull/18994).
+ 
++*Parallel reasoning*
++
++A server with free slots can use them to answer a single request faster. The server runs `n` reasoning chains from the same prompt. From time to time it forks a chain into a short probe that ends the reasoning and asks for the final answer. The probe is decoded greedily, one token per step in the same batch as the chains, and is then thrown away. When enough chains give the same answer, one of them ends its reasoning and writes the normal response. The other chains are canceled. The client gets one choice.
++
++This helps with questions that have a short answer that can be compared, such as a number, a formula or an option. It does not help with open questions, where the answers are never equal.
++
++```sh
++llama-server -m model.gguf --parallel 5 --kv-unified -c 32768
++
++curl http://localhost:8080/v1/chat/completions -d '{
++    "messages": [{"role": "user", "content": "What is 17*23?"}],
++    "parallel_reasoning": {"n": 4, "agree": 2}
++}'
++```
++
++The fields of `parallel_reasoning`, all are optional:
++
++| Field | Default | Explanation |
++| ----- | ------- | ----------- |
++| `n` | `4`, or the number of slots minus 1 if that is less | Number of chains. `1` turns the feature off, except with `agree` 1: then a single chain stops as soon as its own probes are sure |
++| `probe_interval` | `256` | Reasoning tokens of a chain between two probes |
++| `probe_tokens` | `48` | Max tokens of the answer of a probe. An answer that is not complete by then is not counted |
++| `agree` | `2` | Number of chains that must have the same answer, at most `n` |
++| `stable` | `2` | Number of probes in a row with the same answer before a running chain is counted. A chain that ended its reasoning is always counted |
++| `p_min` | `0.8` | Min probability of the answer of a running chain in its newest probe. A chain that ended its reasoning does not need it, see below |
++| `probe_prompt` | from the chat template | Text that ends the reasoning and asks for the answer. If it has an open `{`, as in `\boxed{`, the answer ends at the matching `}`, else at the end of the line. A `{` at the very end is left for the model to write, because many vocabularies have tokens like `{D` |
++
++`p_min` matters for the quality of the answers. The probability of an answer is the product of the probabilities of all its tokens in the probe, including the end of the answer. All tokens that would end it, such as `}` and `}.`, count together. A chain that is asked before it has solved the problem still gives an answer, and early guesses are often the same in several chains, so they can reach a quorum with a wrong answer. In a test with 45 hard math problems, 8 chains each and a 9B model, `agree` 2 and `stable` 2 with 4 chains gave about 35% correct answers with `p_min` 0, 89% with `p_min` 0.8, and a single chain without probes gave 88%. A lower value stops earlier, but check it with your model and your questions.
++
++Answers are compared after small differences in the notation are removed: `$1,024$` and `1024`, `\dfrac{1}{4}` and `1/4`, `x = 5` and `5`, `\text{(A)}` and `A` are equal. No math is done, `0.5` and `1/2` are different.
++
++The response has an additional object:
++
++```json
++"parallel_reasoning": {
++    "winner": 0,
++    "votes": 2,
++    "answer": "391",
++    "n_chains": 4,
++    "n_probes": 6,
++    "tokens_total": 599,
++    "reason": "quorum"
++}
++```
++
++- `votes`: number of chains with the answer of the winner
++- `answer`: the answer that got the votes, as the last probe of the winner wrote it, empty if there were no votes. It is known even if the text of the winner ends at `max_tokens` before it gets to the answer. The text is written after the vote, so in rare cases it can end with a different answer
++- `tokens_total`: tokens generated by all chains and probes. `usage` has only the tokens of the winner
++- `winner`: number of the chain that wrote the response. A chain that a stop word or the end of the generation stopped inside of its reasoning also votes, but it only wins if no other chain with the same answer can write it
++- `reason`: `quorum` if `agree` chains had the same answer. If all chains end without a quorum it is `majority` (most votes, then the highest probability), `first_finished` (no chain gave an answer) or `limit` (all chains hit a limit such as `max_tokens`)
++
++Notes:
++- The server needs `n + 1` slots (`--parallel`) and a unified KV cache (`--kv-unified`). The extra slot is for the probes. More free slots are used for more probes at the same time, until another request needs them. The request waits until `n + 1` slots are free.
++- The prompt is stored once, but each chain needs its own cells for its reasoning. If the context is almost full, the chain with the least sure answer is stopped. The last chain is never stopped, and it is not paused to make room (`--kv-unified-preempt`). If the context is still full and other requests are running, the newest request with `parallel_reasoning` fails and the others go on.
++- With `stream`, nothing is sent until the winner is known. Then its reasoning is sent in one chunk, without `logprobs`, and the rest is streamed as usual.
++- With `temperature` 0 all chains are the same, so there is nothing to gain.
++- The template must have reasoning tags and reasoning must be on. Otherwise set `probe_prompt`. The whole output is then the reasoning, and the winner writes `probe_prompt` before its answer.
++- Status 400 is returned for `n > 1` completions, tools, grammars, `response_format`, `--context-shift`, several prompts in one request and `/v1/responses`. `/v1/messages` ignores the field.
++- Probes never use speculative decoding. The chains do. A recurrent or hybrid model can only roll back a few tokens, so there it is off for the whole request if the drafts can be longer than that.
++- `/v1/chat/completions/control` can only end the reasoning after the winner is known.
++
+ ### POST `/v1/chat/completions/control`: Control a running chat completion in real time
+ 
+ Acts on an in-flight completion identified by its `id` (the `id` field streamed back by `/v1/chat/completions`). The request is processed in parallel with the SSE stream, so the client sends it while still reading tokens.
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 02467d7..43eccc2 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -10,6 +10,7 @@
+ #include "server-queue.h"
+ #include "server-realtime.h"
+ #include "server-schema.h"
++#include "server-parallel.h"
+ #include "server-slot-sched.h"
+ #include "server-stream.h"
+ 
+@@ -147,6 +148,8 @@ enum slot_state {
+     SLOT_STATE_DONE_PROMPT,
+     SLOT_STATE_GENERATING,
+     SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
++    SLOT_STATE_PARKED,     // member of a parallel reasoning group with nothing to decode: a chain that ended its reasoning, or a free probe slot
++    SLOT_STATE_PROBING,    // decodes a probe of a parallel reasoning chain
+ };
+ 
+ struct server_slot; // forward declaration
+@@ -436,6 +439,72 @@ struct server_slot {
+     slot_state   preempt_state = SLOT_STATE_IDLE;
+     uint64_t     preempt_epoch = 0;
+ 
++    // Intent: the place of the slot in a parallel reasoning group, see server-parallel.h.
++    // Constraints: probe is set only in SLOT_STATE_PROBING; the winner keeps the group until its task ends.
++    // Boundary conditions: a slot without a group has the default values.
++    struct parallel_member {
++        std::shared_ptr<server_parallel_group> group; // shared by the slots of the group
++        std::unique_ptr<server_parallel_probe> probe;
++        int32_t i_chain         = -1;    // the chain that this slot runs or probes
++        bool    is_prober       = false; // the slot runs probes, not a chain
++        bool    is_prober_extra = false; // the slot is only borrowed for one probe
++
++        // Intent: tell if the slot belongs to a group that has no winner yet.
++        // Constraints: such a slot must not send anything to the client.
++        // Boundary conditions: false for normal requests and for the winner after the decision.
++        bool is_undecided() const {
++            return group && !group->is_decided();
++        }
++    } parallel;
++
++    bool is_draft_disabled = false;
++
++    // Intent: tell if the next token belongs to the reasoning block.
++    // Constraints: needs the reasoning budget sampler.
++    // Boundary conditions: false before the start tag and while the end tag is forced.
++    bool is_reasoning() const {
++        return common_sampler_reasoning_budget_state(smpl.get()) == REASONING_BUDGET_COUNTING;
++    }
++
++    // Intent: start a probe with the state of a chain.
++    // Constraints: the memory of the chain must match its prompt tokens; the cells are shared, no data is copied.
++    // Boundary conditions: what the slot held before is removed; the adapters are copied too, a probe has no prompt with the invocation of an aLoRA.
++    void fork_probe(const server_slot & chain, std::unique_ptr<server_parallel_probe> && probe) {
++        mem.seq_rm(id, -1, -1);
++        mem.seq_cp(chain.id, id, -1, -1);
++
++        prompt.tokens = chain.prompt.tokens.clone();
++        prompt.lora   = chain.prompt.lora;
++        lora          = chain.lora;
++        alora_invocation_start = chain.alora_invocation_start;
++
++        parallel.i_chain = chain.parallel.i_chain;
++        parallel.probe   = std::move(probe);
++
++        i_batch = -1;
++        state   = SLOT_STATE_PROBING;
++    }
++
++    // Intent: add the next tokens of the probe to the batch.
++    // Constraints: at most n_max tokens; they go to prompt.tokens, as for a generated token.
++    // Boundary conditions: returns false and changes nothing if the batch is full; a batch that gets full takes a part, the rest follows in the next one.
++    bool add_probe_tokens(server_batch & batch, int32_t n_max) {
++        bool added = false;
++        for (int32_t i = 0; i < n_max; ++i) {
++            const llama_token token = parallel.probe->next_token();
++            const int32_t     idx   = batch.size();
++            if (token == LLAMA_TOKEN_NULL || !batch.add(id, token, prompt.tokens.pos_next(), false, false)) {
++                break;
++            }
++            parallel.probe->on_added();
++            batch.set_output(idx, parallel.probe->needs_output());
++            prompt.tokens.push_back(token);
++            i_batch = idx;
++            added   = true;
++        }
++        return added;
++    }
++
+     bool prompt_save(server_prompt_cache & prompt_cache) const {
+         if (prompt.tokens.size() == 0) {
+             return false;
+@@ -554,6 +623,9 @@ struct server_slot {
+         preempt_tokens.clear();
+         preempt_checkpoints.clear();
+ 
++        parallel          = {};
++        is_draft_disabled = false;
++
+         task_prev = std::move(task);
+         task.reset();
+ 
+@@ -711,7 +783,7 @@ struct server_slot {
+     int get_n_draft_max() const {
+         GGML_ASSERT(task);
+ 
+-        if (!can_speculate()) {
++        if (!can_speculate() || is_draft_disabled) {
+             return 0;
+         }
+ 
+@@ -1124,6 +1196,7 @@ public:
+     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
+     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
+     const llama_vocab * vocab = nullptr;
++    std::vector<bool> closing_tokens; // see get_closing_tokens()
+ 
+     // prompt of the "asr" chat template, for live ASR
+     llama_tokens asr_prompt;
+@@ -2417,7 +2490,7 @@ private:
+         slot.sampled = result.tok;
+ 
+         slot.generated.append(token_str, result.tok);
+-        if (slot.task->params.return_tokens) {
++        if (slot.task->params.return_tokens || slot.parallel.is_undecided()) {
+             slot.generated_tokens.push_back(result.tok);
+         }
+         slot.has_next_token = true;
+@@ -2452,7 +2525,7 @@ private:
+             }
+ 
+             slot.add_token(result);
+-            if (slot.task->params.stream) {
++            if (slot.task->params.stream && !slot.parallel.is_undecided()) {
+                 send_partial_response(slot, result, false);
+             }
+         }
+@@ -2626,7 +2699,8 @@ private:
+         queue_results.send(std::move(res));
+     }
+ 
+-    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
++    // tokens: all tokens of the text if it is the first text of a parallel reasoning group
++    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false, const llama_tokens & tokens = {}) {
+         auto res = std::make_unique<server_task_result_cmpl_partial>();
+ 
+         res->id    = slot.task->id;
+@@ -2643,10 +2717,11 @@ private:
+             res->is_begin = true;
+         } else {
+             res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
+-            res->tokens.assign(1, tkn.tok);
++            res->tokens = tokens.empty() ? llama_tokens{ tkn.tok } : tokens;
+         }
+ 
+         res->n_decoded             = slot.stats.n_gen;
++        res->is_first              = slot.stats.n_gen == 1 || !tokens.empty();
+         res->n_prompt_tokens       = slot.task->n_tokens();
+         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
+         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+@@ -2716,6 +2791,10 @@ private:
+         res->stop                  = slot.stop;
+         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+ 
++        if (slot.parallel.group) {
++            res->parallel = slot.parallel.group->result();
++        }
++
+         res->verbose           = slot.task->params.verbose;
+         res->stream            = slot.task->params.stream;
+         res->include_usage     = slot.task->params.include_usage;
+@@ -3031,6 +3110,479 @@ private:
+         return true;
+     }
+ 
++    //
++    // parallel reasoning, see server-parallel.h
++    //
++    // one client task runs on the slots of a group: the parent task and its child tasks run one chain each, one more child runs the probes
++    // the client only knows the parent task, which moves to the winner, so everything else is released like the children of n_cmpl
++    //
++
++    // Intent: make the child task of a probe slot.
++    // Constraints: must batch with the chains, so it has the same type and adapters; probes are greedy and use no sampler settings.
++    // Boundary conditions: has no prompt, the tokens come from the fork.
++    server_task make_prober_task(const server_task & task, int id_parent) {
++        server_task res(task.type);
++        res.id              = queue_tasks.get_new_id();
++        res.id_parent       = id_parent;
++        res.params          = task.params;
++        res.params.sampling = common_params_sampling();
++        res.tokens.has_mtmd = task.tokens.has_mtmd;
++        return res;
++    }
++
++    // Intent: add the child tasks of the other chains and of the probe slot.
++    // Constraints: the ids are made here and not in the HTTP thread, results of tasks that the client does not wait for are dropped.
++    // Boundary conditions: call once, a deferred task keeps its children.
++    void add_parallel_children(server_task & task) {
++        GGML_ASSERT(!task.is_parent());
++
++        for (int32_t i = 1; i < task.params.parallel.n; ++i) {
++            task.add_child(task.id, queue_tasks.get_new_id());
++        }
++        task.child_tasks.push_back(make_prober_task(task, task.id));
++    }
++
++    // Intent: make the slot a probe slot of the group.
++    // Constraints: the slot runs a prober task that was just launched.
++    // Boundary conditions: removes the cached prompt of the slot.
++    void init_prober(server_slot & slot, const std::shared_ptr<server_parallel_group> & group, bool is_extra) {
++        slot.prompt_clear();
++        slot.parallel.group           = group;
++        slot.parallel.is_prober       = true;
++        slot.parallel.is_prober_extra = is_extra;
++        slot.state = SLOT_STATE_PARKED;
++    }
++
++    // Intent: the tokens that start with a closing brace, they end the answer of a probe.
++    // Constraints: reads the vocabulary only once, the model of a server does not change.
++    // Boundary conditions: none of the tokens may match, then the list has only false entries.
++    const std::vector<bool> & get_closing_tokens() {
++        if (closing_tokens.empty()) {
++            closing_tokens.resize(llama_vocab_n_tokens(vocab));
++            for (size_t i = 0; i < closing_tokens.size(); ++i) {
++                const std::string piece = common_token_to_piece(ctx_tgt, (llama_token) i, false);
++                closing_tokens[i] = !piece.empty() && piece[0] == '}';
++            }
++        }
++        return closing_tokens;
++    }
++
++    // Intent: tell if a chain with a draft and a probe are decoded in separate steps anyway.
++    // Constraints: true only for a recurrent state with a bounded rollback and a drafter. Boundary conditions: false without a drafter.
++    bool is_draft_with_probes_split() const {
++        return spec && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
++    }
++
++    // Intent: join the slots of a launched parent task to a group.
++    // Constraints: children has the slots of the chains 1 to n - 1, then the probe slot.
++    // Boundary conditions: drafting is turned off when the drafts are longer than the bounded rollback of the memory, the checkpoint that they need then is not tested with a probe.
++    void start_parallel_group(server_slot & parent, const std::vector<server_slot *> & children) {
++        const auto group = std::make_shared<server_parallel_group>(parent.task->params.parallel);
++
++        // a chain that shares its state with a probe gets a state of its own with its next decode, so a rollback after that decode is safe
++        const auto is_too_short = [&](common_context_seq_rm_type type, const llama_context * ctx) {
++            return type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && common_speculative_n_max(&params_base.speculative) > (int32_t) llama_n_rs_seq(ctx);
++        };
++        const bool is_draft_disabled = spec && (is_too_short(ctx_tgt_seq_rm_type, ctx_tgt) || (ctx_dft && is_too_short(ctx_dft_seq_rm_type, ctx_dft)));
++        if (is_draft_disabled) {
++            SLT_INF(parent, "%s", "parallel reasoning: drafting is disabled for this request, the drafts are longer than the rollback of the memory\n");
++        }
++
++        const auto init_chain = [&](server_slot & slot, int32_t i_chain) {
++            slot.parallel.group   = group;
++            slot.parallel.i_chain = i_chain;
++            slot.is_draft_disabled = is_draft_disabled;
++        };
++
++        init_chain(parent, 0);
++        for (size_t i = 0; i + 1 < children.size(); ++i) {
++            init_chain(*children[i], (int32_t) i + 1);
++        }
++        init_prober(*children.back(), group, /* is_extra = */ false);
++
++        SLT_INF(parent, "parallel reasoning: started %d chains\n", group->params().n);
++    }
++
++    // Intent: release all the slots of a group.
++    // Constraints: takes the pointer by value, the slots drop theirs.
++    // Boundary conditions: keep is not released if set; the prompt of the slot with the parent task stays cached, the others are removed.
++    void release_parallel_group(std::shared_ptr<server_parallel_group> group, const server_slot * keep = nullptr) {
++        for (auto & slot : slots) {
++            if (slot.parallel.group == group && &slot != keep) {
++                slot.release();
++            }
++        }
++    }
++
++    // Intent: find the slot that runs a chain.
++    // Constraints: read-only.
++    // Boundary conditions: nullptr if the slot was released.
++    server_slot * get_chain_slot(const server_parallel_group & group, int32_t i_chain) {
++        for (auto & slot : slots) {
++            if (slot.parallel.group.get() == &group && !slot.parallel.is_prober && slot.parallel.i_chain == i_chain) {
++                return &slot;
++            }
++        }
++        return nullptr;
++    }
++
++    // Intent: find the slot that owns the task of the client.
++    // Constraints: read-only.
++    // Boundary conditions: nullptr if the slot was released, for example after an error.
++    server_slot * get_parent_slot(const server_parallel_group & group) {
++        for (auto & slot : slots) {
++            if (slot.parallel.group.get() == &group && !slot.task->is_child()) {
++                return &slot;
++            }
++        }
++        return nullptr;
++    }
++
++    // Intent: give the task of the client to another chain.
++    // Constraints: both tasks have the same prompt and settings except for the seed, which the samplers already use.
++    // Boundary conditions: no effect if the slot has it already.
++    static void move_parent_task(server_slot & from, server_slot & to) {
++        if (&from != &to) {
++            std::swap(from.task, to.task);
++        }
++    }
++
++    // Intent: tell the group about one more token of a chain.
++    // Constraints: call after process_token(); is_last: the last token of the batch or of the chain.
++    // Boundary conditions: returns true if the group has no winner yet, then the slot must not send anything.
++    bool process_chain_token(server_slot & slot, bool is_last) {
++        if (!slot.parallel.group) {
++            return false;
++        }
++        slot.parallel.group->on_tokens(slot.parallel.i_chain, 1, slot.is_reasoning());
++
++        if (!slot.parallel.is_undecided()) {
++            return false;
++        }
++        if (is_last) {
++            update_parallel_chain(slot);
++        }
++        return true;
++    }
++
++    // Intent: tell the group that a chain ended its reasoning, stopped inside of it or hit a limit, then park the chain until the group is decided.
++    // Constraints: call after process_token() for the last token of the batch.
++    // Boundary conditions: a chain that goes on is not changed. After an end of generation token inside of a draft,
++    // the memory can hold a few tokens more than the text, they only reach the last probe of this chain.
++    void update_parallel_chain(server_slot & slot) {
++        const bool is_done = common_sampler_reasoning_budget_state(slot.smpl.get()) == REASONING_BUDGET_DONE;
++
++        if (slot.has_next_token && !is_done) {
++            slot.print_timings_tg();
++            return;
++        }
++
++        if (!slot.has_next_token && slot.stop != STOP_TYPE_EOS && slot.stop != STOP_TYPE_WORD) {
++            slot.parallel.group->on_limit(slot.parallel.i_chain);
++        } else if (!slot.has_next_token && slot.is_reasoning()) {
++            slot.parallel.group->on_stopped(slot.parallel.i_chain);
++        } else {
++            slot.parallel.group->on_finished(slot.parallel.i_chain);
++        }
++
++        SLT_TRC(slot, "parallel reasoning: chain %d ended, n_gen = %d, stop = %d\n", slot.parallel.i_chain, (int) slot.stats.n_gen, (int) slot.stop);
++
++        slot.state = SLOT_STATE_PARKED;
++    }
++
++    // Intent: store the answer of a probe and remove the fork.
++    // Constraints: nothing of the probe goes to the chain or to the client.
++    // Boundary conditions: a probe without an answer gives an empty one.
++    void end_parallel_probe(server_slot & slot) {
++        const auto & probe = *slot.parallel.probe;
++        slot.parallel.group->on_probe(slot.parallel.i_chain, probe.answer(), probe.p(), probe.n_tokens());
++
++        SLT_TRC(slot, "parallel reasoning: chain %d, answer = '%s', p = %.3f, n_tokens = %d\n",
++                slot.parallel.i_chain, probe.answer().c_str(), probe.p(), probe.n_tokens());
++
++        free_prober(slot);
++    }
++
++    // Intent: remove the fork from a probe slot.
++    // Constraints: the answer is lost, the caller tells the group.
++    // Boundary conditions: a borrowed slot is released, the slot of the group waits for the next probe.
++    void free_prober(server_slot & slot) {
++        if (slot.parallel.is_prober_extra) {
++            slot.release();
++            return;
++        }
++
++        slot.prompt_clear();
++        slot.parallel.probe.reset();
++        slot.parallel.i_chain = -1;
++        slot.state   = SLOT_STATE_PARKED;
++    }
++
++    // Intent: give the borrowed probe slots back, another request needs them.
++    // Constraints: the groups keep their own probe slots; the canceled probes run again later.
++    // Boundary conditions: returns false if no slot is borrowed. No new ones are borrowed while a request waits, see get_probe_slot().
++    bool cancel_extra_probes() {
++        bool res = false;
++        for (auto & slot : slots) {
++            if (slot.parallel.is_prober_extra) {
++                SLT_TRC(slot, "parallel reasoning: canceled the probe of chain %d, another request needs the slot\n", slot.parallel.i_chain);
++                slot.parallel.group->on_probe_canceled(slot.parallel.i_chain, slot.parallel.probe->n_tokens());
++                slot.release();
++                res = true;
++            }
++        }
++        return res;
++    }
++
++    // Intent: take a chain out of the group and free its cells.
++    // Constraints: also stops the probe of the chain, the fork would keep the cells of the chain.
++    // Boundary conditions: works if the slot of the chain is already released; a chain with the task of the client must hand it over first.
++    void drop_parallel_chain(server_parallel_group & group, int32_t i_chain) {
++        for (auto & slot : slots) {
++            if (slot.parallel.group.get() == &group && slot.state == SLOT_STATE_PROBING && slot.parallel.i_chain == i_chain) {
++                group.on_tokens(i_chain, slot.parallel.probe->n_tokens(), false);
++                free_prober(slot);
++            }
++        }
++
++        group.on_dropped(i_chain);
++
++        if (server_slot * slot = get_chain_slot(group, i_chain)) {
++            slot->release();
++        }
++    }
++
++    // Intent: upper bound of the cells that are needed after the next batch.
++    // Constraints: counts the prompt of a group once; cells shared between other requests are counted for each of them.
++    // Boundary conditions: idle slots are not counted, their cells are freed when the cache is full.
++    int32_t get_n_cells_needed() const {
++        const int32_t n_step = 1 + (spec ? common_speculative_n_max(spec.get()) : 0);
++
++        int32_t res = 0;
++        for (const auto & slot : slots) {
++            if (!slot.is_processing()) {
++                continue;
++            }
++            if (slot.parallel.is_prober) {
++                res += slot.parallel.probe ? slot.parallel.probe->n_tokens() + 1 : 0;
++                continue;
++            }
++            res += std::max(slot.prompt.n_tokens(), slot.state == SLOT_STATE_PREEMPTED ? 0 : slot.task->n_tokens()) + n_step;
++            if (slot.parallel.is_undecided() && slot.task->is_child()) {
++                res -= slot.task->n_tokens();
++            }
++        }
++        return res;
++    }
++
++    // Intent: get a slot for a probe.
++    // Constraints: an idle slot is borrowed only if no other request waits for one and it holds no cached prompt.
++    // Boundary conditions: nullptr if there is none now; throws if the group lost its own probe slot, else it could wait forever.
++    server_slot * get_probe_slot(const server_slot & chain) {
++        bool has_prober = false;
++        for (auto & slot : slots) {
++            if (slot.parallel.group != chain.parallel.group || !slot.parallel.is_prober) {
++                continue;
++            }
++            if (slot.state == SLOT_STATE_PARKED) {
++                return &slot;
++            }
++            has_prober |= !slot.parallel.is_prober_extra;
++        }
++        if (!has_prober) {
++            throw std::runtime_error("the probe slot of the group was lost");
++        }
++
++        if (queue_tasks.queue_tasks_deferred_size() > 0) {
++            return nullptr;
++        }
++
++        for (auto & slot : slots) {
++            if (!slot.is_processing() && slot.prompt.n_tokens() == 0) {
++                const server_task & task = *chain.task;
++                const int id_parent = task.is_child() ? task.id_parent : task.id;
++                if (!launch_slot_with_task(slot, make_prober_task(task, id_parent))) {
++                    return nullptr;
++                }
++                init_prober(slot, chain.parallel.group, /* is_extra = */ true);
++                return &slot;
++            }
++        }
++
++        return nullptr;
++    }
++
++    // Intent: start the probes that are due.
++    // Constraints: call when the memory of the chains matches their tokens.
++    // Boundary conditions: a probe waits for a free slot; if the cells are not enough the last probe of a chain is skipped, the others wait.
++    void start_parallel_probes(server_parallel_group & group) {
++        const auto & params = group.params();
++
++        for (int32_t i_chain = group.next_probe(); i_chain >= 0; i_chain = group.next_probe()) {
++            const server_slot & chain = *get_chain_slot(group, i_chain);
++
++            const bool is_reasoning = chain.is_reasoning();
++
++            llama_tokens tokens = is_reasoning ? params.tokens_probe : params.tokens_final;
++            if (chain.has_next_token) {
++                // the last sampled token is not in the memory yet, a token that stopped the chain is left out
++                tokens.insert(tokens.begin(), chain.sampled);
++            }
++
++            const int32_t n_max = (int32_t) tokens.size() + params.probe_tokens;
++            if (get_n_cells_needed() + n_max > (int32_t) llama_n_ctx(ctx_tgt)) {
++                if (chain.state != SLOT_STATE_PARKED) {
++                    return;
++                }
++                SLT_WRN(chain, "parallel reasoning: not enough memory for the last probe of chain %d\n", i_chain);
++                group.on_probe_start(i_chain);
++                group.on_probe(i_chain, "", 0.0f, 0);
++                continue;
++            }
++
++            server_slot * slot = get_probe_slot(chain);
++            if (slot == nullptr) {
++                return; // the probes that are running free a slot
++            }
++
++            slot->fork_probe(chain, std::make_unique<server_parallel_probe>(std::move(tokens), params.probe_tokens, params.answer));
++            group.on_probe_start(i_chain);
++        }
++    }
++
++    // Intent: let the winner write the answer and release the rest of the group.
++    // Constraints: from here on the winner is a normal request with the task of the client.
++    // Boundary conditions: waits for a later step if the winner replays a draft or has half of a UTF-8 character;
++    // a winner that already stopped sends its final response here.
++    void finish_parallel_group(const std::shared_ptr<server_parallel_group> & group, server_slot & parent, const server_parallel_result & verdict) {
++        server_slot & winner = *get_chain_slot(*group, verdict.winner);
++
++        if (winner.state == SLOT_STATE_GENERATING) {
++            const auto & text = winner.generated.text;
++            if (!winner.spec_draft.empty() || validate_utf8(text) < text.size()) {
++                return;
++            }
++        }
++
++        SLT_INF(winner, "parallel reasoning: chain %d wins, reason = %s, votes = %d\n",
++                verdict.winner, server_parallel_reason_name(verdict.reason), verdict.votes);
++
++        group->on_decided(verdict);
++
++        move_parent_task(parent, winner);
++        release_parallel_group(group, &winner);
++
++        // nothing was streamed until now, the first chunk also has the role, so it is sent even without text
++        if (winner.task->params.stream) {
++            completion_token_output text;
++            text.tok          = winner.sampled;
++            text.prob         = 1.0f;
++            text.text_to_send = winner.generated.text.substr(0, winner.n_sent_text);
++            send_partial_response(winner, text, false, false, winner.generated_tokens);
++        }
++        if (!winner.task->params.return_tokens) {
++            winner.generated_tokens.clear();
++        }
++
++        if (!winner.has_next_token) {
++            winner.print_timings();
++            send_final_response(winner);
++            winner.release();
++            return;
++        }
++
++        winner.state = SLOT_STATE_GENERATING;
++        common_sampler_reasoning_budget_force(winner.smpl.get()); // no effect after the reasoning block
++    }
++
++    // Intent: the only place where the state of a group moves on: lost slots, full memory, decision, new probes.
++    // Constraints: call before the batch is filled, no token of the group may be pending in a batch.
++    // Boundary conditions: waits until the prompt is processed; a group that lost the task of the client is released.
++    void update_parallel_group(const std::shared_ptr<server_parallel_group> & group) {
++        server_slot * parent = get_parent_slot(*group);
++        if (parent == nullptr) {
++            // the client already got an error
++            release_parallel_group(group);
++            return;
++        }
++
++        std::vector<bool> is_probed(group->params().n, false);
++        for (const auto & slot : slots) {
++            if (slot.parallel.group != group) {
++                continue;
++            }
++            if (slot.state == SLOT_STATE_PROBING) {
++                is_probed[slot.parallel.i_chain] = true;
++            } else if (slot.state != SLOT_STATE_PARKED && slot.state != SLOT_STATE_GENERATING) {
++                return; // the prompt is not done
++            }
++        }
++
++        // slots that were released after an error
++        for (int32_t i = 0; i < group->params().n; ++i) {
++            if (!is_probed[i]) {
++                group->on_probe(i, "", 0.0f, 0); // no effect if the chain has no probe
++            }
++            if (!get_chain_slot(*group, i)) {
++                drop_parallel_chain(*group, i);
++            }
++        }
++
++        // the chains use memory that is left over, stop some of them before the cache is full
++        while (get_n_cells_needed() > (int32_t) llama_n_ctx(ctx_tgt)) {
++            const int32_t i_chain = group->weakest();
++            if (i_chain < 0) {
++                break;
++            }
++
++            server_slot & slot = *get_chain_slot(*group, i_chain);
++            SLT_WRN(slot, "parallel reasoning: the KV cache is almost full, stopping chain %d\n", i_chain);
++
++            if (&slot == parent) {
++                for (auto & other : slots) {
++                    if (other.parallel.group == group && !other.parallel.is_prober && &other != parent) {
++                        move_parent_task(*parent, other);
++                        parent = &other;
++                        break;
++                    }
++                }
++            }
++            drop_parallel_chain(*group, i_chain);
++        }
++
++        const auto verdict = group->decide();
++        if (verdict.winner >= 0) {
++            finish_parallel_group(group, *parent, verdict);
++            return;
++        }
++
++        start_parallel_probes(*group);
++    }
++
++    // Intent: update every group that has no winner yet.
++    // Constraints: an error in one group must not stop the others.
++    // Boundary conditions: no groups: does nothing.
++    void update_parallel_groups() {
++        std::vector<std::shared_ptr<server_parallel_group>> groups;
++        for (const auto & slot : slots) {
++            if (slot.parallel.is_undecided() && std::find(groups.begin(), groups.end(), slot.parallel.group) == groups.end()) {
++                groups.push_back(slot.parallel.group);
++            }
++        }
++
++        for (const auto & group : groups) {
++            try {
++                update_parallel_group(group);
++            } catch (const std::exception & e) {
++                SRV_ERR("parallel reasoning: got exception: %s\n", e.what());
++                if (const server_slot * parent = get_parent_slot(*group)) {
++                    send_error(*parent, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
++                }
++                release_parallel_group(group);
++            }
++        }
++    }
++
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
+@@ -3357,10 +3909,26 @@ private:
+ 
+                     const int id_task = task.id;
+ 
+-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
++                    const bool is_parallel = task.params.parallel.enabled();
++                    if (is_parallel && !task.tokens.validate(ctx_tgt)) {
++                        // checked again at launch, but there the client would not get the error of a child task
++                        send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++                    // a deferred task has them already
++                    if (is_parallel && !task.is_parent()) {
++                        add_parallel_children(task);
++                    }
++
++                    auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+ 
+                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
+ 
++                    if ((slot == nullptr || slot->parallel.is_prober_extra) && cancel_extra_probes()) {
++                        plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
++                        slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
++                    }
++
+                     //
+                     // slot scheduling logic
+                     //
+@@ -3384,6 +3952,9 @@ private:
+                         // try getting free slots for all child tasks
+                         size_t n_child_tasks = task.child_tasks.size();
+                         child_slots = get_free_slots(n_child_tasks, slot->id);
++                        if (child_slots.size() < n_child_tasks && cancel_extra_probes()) {
++                            child_slots = get_free_slots(n_child_tasks, slot->id);
++                        }
+                         if (child_slots.size() < n_child_tasks) {
+                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
+                             queue_tasks.defer(std::move(task));
+@@ -3401,8 +3972,15 @@ private:
+                     if (task.is_parent()) {
+                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
+                             SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
++                            if (is_parallel) {
++                                // the client does not know the child tasks, so it did not get their error
++                                send_error(id_task, "failed to launch the reasoning chains, see the server log", ERROR_TYPE_SERVER);
++                            }
+                             break; // drop the task
+                         }
++                        if (is_parallel) {
++                            start_parallel_group(*slot, child_slots);
++                        }
+                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
+                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                         break; // drop the task
+@@ -3428,7 +4006,11 @@ private:
+                     // release slot linked with the task id
+                     for (auto & slot : slots) {
+                         if (slot.task && slot.task->id == task.id_target) {
+-                            slot.release();
++                            if (slot.parallel.is_undecided()) {
++                                release_parallel_group(slot.parallel.group);
++                            } else {
++                                slot.release();
++                            }
+                             break;
+                         }
+                     }
+@@ -3448,7 +4030,10 @@ private:
+                         break;
+                     }
+ 
+-                    if (task.params.control_action == SERVER_CONTROL_ACTION_REASONING_END) {
++                    if (task.params.control_action == SERVER_CONTROL_ACTION_REASONING_END && slot->parallel.is_undecided()) {
++                        res->success = false;
++                        res->message = "the reasoning chains of this completion have not agreed yet";
++                    } else if (task.params.control_action == SERVER_CONTROL_ACTION_REASONING_END) {
+                         // the budget sampler only exists when reasoning control was armed
+                         if (!slot->task->params.sampling.reasoning_control) {
+                             res->success = false;
+@@ -4127,6 +4712,9 @@ private:
+             }
+         });
+ 
++        // no token of the groups is pending in a batch here, so the memory of the chains matches their tokens
++        update_parallel_groups();
++
+         // apply context-shift if needed
+         // TODO: simplify and improve
+         iterate(slots, [&](server_slot & slot) {
+@@ -4336,6 +4924,18 @@ private:
+             slot.handle_last_sampled_token(batch);
+         });
+ 
++        // the probes ride along with the chains, one token each
++        // a recurrent state splits sequences of different length into decodes of their own, then it is cheaper to feed the text of a probe at once
++        const int32_t n_probe_max = is_draft_with_probes_split() ? llama_n_batch(ctx_tgt) : 1;
++        iterate(slots, [&](server_slot & slot) {
++            if (slot.state != SLOT_STATE_PROBING || (slot_batched && !slot_batched->can_batch_with(slot))) {
++                return;
++            }
++            if (slot.add_probe_tokens(batch, n_probe_max) && !slot_batched) {
++                slot_batched = &slot;
++            }
++        });
++
+         // process in chunks of params.n_batch
+         int32_t n_batch  = llama_n_batch(ctx_tgt);
+         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+@@ -4362,6 +4962,9 @@ private:
+                 }
+ 
+                 // check if this is a child slot, or a slot that waits for a donor
++                if (slot.state == SLOT_STATE_PARKED || slot.state == SLOT_STATE_PROBING) {
++                    return;
++                }
+                 if (slot.state == SLOT_STATE_WAIT_OTHER) {
+                     if (slot.id_slot_donor == -1) {
+                         SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
+@@ -5040,6 +5643,71 @@ private:
+         return true;
+     }
+ 
++    // Intent: take the tokens of a slot that are not decoded yet out of the batch.
++    // Constraints: the entries before `off` are decoded and stay; the batch index of the other slots is fixed. Only for slots that feed tokens, not embeddings.
++    // Boundary conditions: returns the number of removed entries, 0 if there are none.
++    int32_t remove_undecoded(server_slot & victim, int32_t off) {
++        // the entries of the victim that are not decoded yet and sit before batch index i
++        const auto n_removed_before = [&](int32_t i) {
++            return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
++                    [&](const auto & t) { return t.id_slot == victim.id; });
++        };
++
++        // fix the batch index of the other slots, then drop the entries of the victim
++        victim.i_batch = -1;
++
++        for (auto & slot : slots) {
++            if (slot.i_batch >= 0) {
++                slot.i_batch -= n_removed_before(slot.i_batch);
++            }
++            for (auto & i : slot.spec_i_batch) {
++                i -= n_removed_before(i);
++            }
++        }
++
++        const int32_t n_removed = n_removed_before(batch.size());
++        batch.remove_slot(victim.id, off);
++        return n_removed;
++    }
++
++    // Intent: the KV cache is full and no request can be paused: end the newest parallel reasoning group so that the other requests can go on.
++    // Constraints: only its client gets an error; the batch entries before `off` are already decoded.
++    // Boundary conditions: also ends a group that has a winner. Returns false if there is no group, or if nothing else is running, then the group does not fit on its own.
++    bool fail_newest_parallel_group(int32_t off) {
++        std::shared_ptr<server_parallel_group> group;
++        int id_newest = -1;
++        for (const auto & slot : slots) {
++            if (slot.parallel.group && !slot.task->is_child() && slot.task->id > id_newest) {
++                group     = slot.parallel.group;
++                id_newest = slot.task->id;
++            }
++        }
++
++        const bool has_others = std::any_of(slots.begin(), slots.end(), [&](const auto & slot) {
++            return slot.is_processing() && slot.parallel.group != group;
++        });
++        const bool has_embd = std::any_of(batch.tokens.begin() + off, batch.tokens.end(), [&](const auto & t) {
++            return t.i_embd >= 0 && get_slot_by_id(t.id_slot)->parallel.group == group;
++        });
++        if (!group || !has_others || has_embd) {
++            return false;
++        }
++
++        for (auto & slot : slots) {
++            if (slot.parallel.group == group) {
++                remove_undecoded(slot, off);
++            }
++        }
++
++        server_slot & parent = *get_parent_slot(*group);
++        SLT_WRN(parent, "%s", "parallel reasoning: the KV cache is full, stopping the newest group\n");
++        send_error(parent, "Context size has been exceeded.");
++        release_parallel_group(group);
++        parent.prompt_clear();
++
++        return true;
++    }
++
+     // the KV cache is full: pause the request that the scheduler picks so that the others can go on
+     // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
+     // returns false when no request can be paused to make room
+@@ -5059,26 +5727,7 @@ private:
+ 
+         server_slot * victim = get_slot_by_id(id_victim);
+ 
+-        // the entries of the victim that are not decoded yet and sit before batch index i
+-        const auto n_removed_before = [&](int32_t i) {
+-            return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
+-                    [&](const auto & t) { return t.id_slot == victim->id; });
+-        };
+-
+-        // fix the batch index of the other slots, then drop the entries of the victim
+-        victim->i_batch = -1;
+-
+-        for (auto & slot : slots) {
+-            if (slot.i_batch >= 0) {
+-                slot.i_batch -= n_removed_before(slot.i_batch);
+-            }
+-            for (auto & i : slot.spec_i_batch) {
+-                i -= n_removed_before(i);
+-            }
+-        }
+-
+-        const int32_t n_removed = n_removed_before(batch.size());
+-        batch.remove_slot(victim->id, off);
++        const int32_t n_removed = remove_undecoded(*victim, off);
+ 
+         victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
+ 
+@@ -5165,6 +5814,10 @@ private:
+                 }
+             }
+ 
++            if (ret == 1 && (n_batch == 1 || spec) && fail_newest_parallel_group(off)) {
++                return false;
++            }
++
+             {
+                 std::string err;
+ 
+@@ -5370,7 +6023,13 @@ private:
+                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+             }
+ 
+-            if (!process_token(result, slot)) {
++            const bool has_next_token = process_token(result, slot);
++
++            if (process_chain_token(slot, /* is_last = */ true)) {
++                return;
++            }
++
++            if (!has_next_token) {
+                 // release slot because of stop condition
+                 slot.print_timings();
+                 send_final_response(slot);
+@@ -5515,7 +6174,18 @@ private:
+ 
+                 slot.stats.n_gen += 1;
+ 
+-                if (!process_token(result, slot)) {
++                const bool has_next_token = process_token(result, slot);
++
++                // the end of the reasoning is checked after the last token, the ones after it are part of the text
++                const bool is_last = !has_next_token || i + 1 == ids.size();
++                if (process_chain_token(slot, is_last)) {
++                    if (is_last) {
++                        return;
++                    }
++                    continue;
++                }
++
++                if (!has_next_token) {
+                     slot.print_timings();
+                     send_final_response(slot);
+                     slot.release();
+@@ -5528,6 +6198,29 @@ private:
+ 
+             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+         });
++
++        // probes of the parallel reasoning chains, always greedy
++        iterate(slots, [&](server_slot & slot) {
++            if (slot.state != SLOT_STATE_PROBING || !is_inside_view(slot.i_batch)) {
++                return;
++            }
++
++            const int tok_idx = slot.i_batch - off;
++            slot.i_batch = -1;
++
++            if (!slot.parallel.probe->needs_output()) {
++                return;
++            }
++
++            // the tokens that end the answer share their probability, the leading ones are enough
++            const bool is_end = slot.parallel.probe->ends_with_brace();
++            const llama_token_data top = server_parallel_pick(get_token_probabilities(ctx_tgt, tok_idx, is_end ? 64 : 1), is_end ? get_closing_tokens() : std::vector<bool>());
++            slot.parallel.probe->on_sampled(top.id, common_token_to_piece(ctx_tgt, top.id, false), top.p, llama_vocab_is_eog(vocab, top.id));
++
++            if (slot.parallel.probe->is_done()) {
++                end_parallel_probe(slot);
++            }
++        });
+     }
+ 
+     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
+@@ -5786,6 +6479,41 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
+ // server_routes
+ //
+ 
++// Intent: collect what a parallel reasoning group must know about the request and the server.
++// Constraints: call after the chat session is applied to the task; the rules are in server_parallel_init().
++// Boundary conditions: the texts stay empty for a raw prompt or a template without reasoning tags.
++static server_parallel_request make_parallel_request(
++        const server_task & task,
++        const common_chat_session & session,
++        const json & data,
++        const common_params & params,
++        const llama_vocab * vocab,
++        size_t n_prompts) {
++    const auto res_type = task.params.res_type;
++
++    server_parallel_request res;
++    res.is_supported   = task.type == SERVER_TASK_TYPE_COMPLETION &&
++        (res_type == TASK_RESPONSE_TYPE_NONE || res_type == TASK_RESPONSE_TYPE_OAI_CHAT || res_type == TASK_RESPONSE_TYPE_OAI_CMPL);
++    res.has_tools      = !json_value(data, "tools", json::array()).empty() && json_value(data, "tool_choice", json("auto")) != "none";
++    res.has_one_prompt = n_prompts == 1;
++    res.n_cmpl         = task.params.n_cmpl;
++    res.n_slots        = params.n_parallel;
++    res.is_kv_unified  = params.kv_unified;
++    res.has_ctx_shift  = params.ctx_shift;
++
++    if (session.has_template() && !session.thinking_end_tags().empty()) {
++        res.thinking_start = session.thinking_start_tag();
++        res.thinking_end   = session.thinking_end_tags().front();
++        res.answer_start   = session.answer_start_tag();
++    }
++    res.generation_prompt = session.generation_prompt();
++
++    res.prompt     = task.tokens.get_text_tokens();
++    res.tokenize   = [vocab](const std::string & text)    { return common_tokenize(vocab, text, false, true); };
++    res.detokenize = [vocab](const llama_tokens & tokens) { return common_detokenize(vocab, tokens, true); };
++    return res;
++}
++
+ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             const server_http_req & req,
+             server_task_type type,
+@@ -5870,6 +6598,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             task.params.oaicompat_cmpl_id = completion_id;
+             task.params.oaicompat_model   = meta->model_name;
+ 
++            if (task.params.parallel.enabled()) {
++                server_parallel_init(task.params.parallel, task.params.sampling,
++                        make_parallel_request(task, chat_session, data, params, ctx_server.vocab, inputs.size()));
++            }
++
+             // prepare child tasks
+             if (task.params.n_cmpl > 1) {
+                 int n_children = task.params.n_cmpl - 1;
+diff --git a/tools/server/server-parallel.cpp b/tools/server/server-parallel.cpp
+new file mode 100644
+index 0000000..0c47e17
+--- /dev/null
++++ b/tools/server/server-parallel.cpp
+@@ -0,0 +1,707 @@
++#include "server-parallel.h"
++
++#include <algorithm>
++#include <cctype>
++#include <map>
++#include <stdexcept>
++#include <utility>
++
++// Intent: policy of the parallel reasoning, see server-parallel.h.
++// Constraints: no llama.cpp calls, so that it can be tested without a model.
++// Boundary conditions: see the header.
++
++//
++// probe texts
++//
++
++// Intent: number of opening braces without a closing one.
++// Constraints: counts characters only, no escapes.
++// Boundary conditions: extra closing braces do not go below 0.
++static int32_t count_open_braces(const std::string & text) {
++    int32_t depth = 0;
++    for (const char c : text) {
++        if (c == '{') {
++            depth++;
++        } else if (c == '}') {
++            depth = std::max(0, depth - 1);
++        }
++    }
++    return depth;
++}
++
++// Intent: remove the line breaks before a tag.
++// Constraints: only at the start.
++// Boundary conditions: a tag of line breaks only is kept.
++static std::string trim_line_breaks(const std::string & tag) {
++    const size_t pos = tag.find_first_not_of('\n');
++    return pos == std::string::npos ? tag : tag.substr(pos);
++}
++
++server_parallel_prompts server_parallel_make_prompts(const std::string & end_tag, const std::string & answer_start, const std::string & probe_prompt) {
++    server_parallel_prompts res;
++
++    // the tag can start with a line break that the text does not have
++    const std::string tag = trim_line_breaks(end_tag);
++
++    // templates that start the answer with a header have no line breaks around the tag
++    res.close = (answer_start.empty() ? "\n" : "") + tag;
++
++    if (!probe_prompt.empty()) {
++        const size_t pos = tag.empty() ? std::string::npos : probe_prompt.rfind(tag);
++        res.probe = probe_prompt;
++        res.final = pos == std::string::npos ? probe_prompt : probe_prompt.substr(pos + tag.size());
++    } else {
++        res.final = (answer_start.empty() ? "\n\n" : answer_start) + "**Final Answer:** \\boxed{";
++        res.probe = res.close + res.final;
++    }
++
++    if (res.final.size() > 1 && res.final.back() == '{') {
++        // both texts have the same end
++        res.probe.pop_back();
++        res.final.pop_back();
++        res.answer = SERVER_PARALLEL_ANSWER_BRACES;
++    } else {
++        res.answer = count_open_braces(res.probe) > 0 ? SERVER_PARALLEL_ANSWER_OPEN_BRACE : SERVER_PARALLEL_ANSWER_LINE;
++    }
++
++    return res;
++}
++
++//
++// request
++//
++
++// Intent: find the last place of a token sequence in the prompt.
++// Constraints: read-only.
++// Boundary conditions: -1 if it is not there or the sequence is empty.
++static int32_t find_last(const std::vector<llama_token> & tokens, const std::vector<llama_token> & seq) {
++    const auto it = seq.empty() ? tokens.end() : std::find_end(tokens.begin(), tokens.end(), seq.begin(), seq.end());
++    return it == tokens.end() ? -1 : (int32_t) (it - tokens.begin());
++}
++
++// Intent: find the tag that ends the reasoning of this request.
++// Constraints: the tags of the template go before the ones in sampling, which the client can set.
++// Boundary conditions: empty if there are no tags or if the template closed the block in the prompt; sets reasoning_active if a prompt without template tags ends inside of the block.
++static std::string find_end_tag(common_params_sampling & sampling, const server_parallel_request & request) {
++    if (sampling.reasoning_budget_start.empty() || sampling.reasoning_budget_end.empty()) {
++        return "";
++    }
++
++    if (!request.thinking_end.empty()) {
++        // the template closes the block when reasoning is turned off
++        const size_t pos_end   = request.generation_prompt.rfind(trim_line_breaks(request.thinking_end));
++        const size_t pos_start = request.generation_prompt.rfind(request.thinking_start);
++        const bool   is_closed = pos_end != std::string::npos && (pos_start == std::string::npos || pos_end > pos_start);
++        return is_closed ? "" : request.thinking_end;
++    }
++
++    const int32_t pos_start = find_last(request.prompt, sampling.reasoning_budget_start);
++    sampling.reasoning_active = pos_start >= 0 && std::all_of(sampling.reasoning_budget_end.begin(), sampling.reasoning_budget_end.end(),
++            [&](const auto & seq) { return find_last(request.prompt, seq) < pos_start; });
++    return request.detokenize(sampling.reasoning_budget_end.front());
++}
++
++void server_parallel_init(server_parallel_params & parallel, common_params_sampling & sampling, const server_parallel_request & request) {
++    if (!parallel.enabled()) {
++        return;
++    }
++
++    const auto check = [](bool ok, const std::string & msg) {
++        if (!ok) {
++            throw std::invalid_argument("parallel_reasoning: " + msg);
++        }
++    };
++
++    check(request.is_supported,     "only supported by the completion and chat completion endpoints");
++    check(request.n_cmpl <= 1,      "not supported together with n > 1");
++    check(request.has_one_prompt,   "this endpoint supports only one prompt per request");
++    check(!request.has_tools,       "not supported together with tools");
++    check(sampling.grammar.empty(), "not supported together with a grammar, json_schema or response_format");
++    check(parallel.n < request.n_slots, string_format("n = %d needs %d slots, one for each chain and one for the probes, but the server has %d, see --parallel",
++                parallel.n, parallel.n + 1, request.n_slots));
++    check(request.is_kv_unified,    "needs a unified KV cache, see --kv-unified");
++    check(!request.has_ctx_shift,   "not supported together with --context-shift");
++
++    const std::string end_tag = find_end_tag(sampling, request);
++    check(!end_tag.empty() || !parallel.probe_prompt.empty(),
++            "the prompt has no reasoning block to end, turn on reasoning, use a chat template with reasoning tags or set probe_prompt");
++
++    const auto prompts = server_parallel_make_prompts(end_tag, request.answer_start, parallel.probe_prompt);
++
++    parallel.tokens_probe     = request.tokenize(prompts.probe);
++    parallel.tokens_final     = request.tokenize(prompts.final);
++    parallel.answer           = prompts.answer;
++
++    // a probe decodes one token per step
++    const size_t n_probe_max = 256;
++    check(!parallel.tokens_probe.empty() && parallel.tokens_probe.size() <= n_probe_max,
++            string_format("probe_prompt must have 1 to %zu tokens, but it has %zu", n_probe_max, parallel.tokens_probe.size()));
++
++    if (end_tag.empty()) {
++        // the whole output is the reasoning, the probe text ends it
++        sampling.reasoning_active        = true;
++        sampling.reasoning_budget_tokens = -1;
++        sampling.reasoning_budget_start  = {};
++        sampling.reasoning_budget_end    = { parallel.tokens_probe };
++        sampling.reasoning_budget_forced = parallel.tokens_probe;
++    } else if (sampling.reasoning_budget_forced.empty() || sampling.reasoning_budget_forced == sampling.reasoning_budget_end.front()) {
++        // no reasoning_budget_message: the winner is stopped in the middle of a line, some models go on thinking if the tag is not on its own line
++        sampling.reasoning_budget_forced = request.tokenize(prompts.close);
++    }
++
++    // the budget sampler ends the reasoning of the winner
++    sampling.reasoning_control = true;
++}
++
++//
++// answers
++//
++
++// Intent: tell if the text is one number with thousands separators.
++// Constraints: groups of exactly 3 digits after the first comma, an optional sign and decimals.
++// Boundary conditions: a number without a comma gives false, there is nothing to remove.
++static bool is_number_with_commas(const std::string & text) {
++    const auto n_digits = [&](size_t pos) {
++        size_t n = 0;
++        while (pos + n < text.size() && std::isdigit((unsigned char) text[pos + n])) {
++            n++;
++        }
++        return n;
++    };
++
++    size_t pos = !text.empty() && (text[0] == '-' || text[0] == '+') ? 1 : 0;
++    size_t n   = n_digits(pos);
++    if (n < 1 || n > 3) {
++        return false;
++    }
++    pos += n;
++
++    size_t n_commas = 0;
++    while (pos < text.size() && text[pos] == ',') {
++        if (n_digits(pos + 1) != 3) {
++            return false;
++        }
++        pos += 4;
++        n_commas++;
++    }
++    if (pos < text.size() && text[pos] == '.') {
++        n = n_digits(pos + 1);
++        pos += 1 + n;
++        if (n == 0) {
++            return false;
++        }
++    }
++    return n_commas > 0 && pos == text.size();
++}
++
++// Intent: remove the LaTeX commands and spaces that only change the look.
++// Constraints: a space between two digits stays, "1 2" is not "12".
++// Boundary conditions: unknown commands and a wrapper without a closing brace are kept.
++static std::string remove_formatting(std::string text) {
++    static const std::vector<std::pair<std::string, std::string>> rules = {
++        { "\\dfrac", "\\frac" },
++        { "\\tfrac", "\\frac" },
++        { "\\right", ""       },
++        { "\\left",  ""       },
++        { "{,}",     ","      },
++        { "\\$",     ""       },
++        { "\\!",     ""       },
++        { "\\;",     " "      },
++        { "$",       ""       },
++    };
++    static const std::vector<std::string> wrappers = { "\\text{", "\\textbf{", "\\mathrm{", "\\mathbf{" };
++
++    const auto is_digit = [](const std::string & str, size_t i) {
++        return i < str.size() && std::isdigit((unsigned char) str[i]);
++    };
++
++    std::string res;
++    bool has_space = false;
++    const auto add = [&](const std::string & part) {
++        if (has_space && !res.empty() && is_digit(res, res.size() - 1) && is_digit(part, 0)) {
++            res += ' ';
++        }
++        has_space = false;
++        res += part;
++    };
++
++    for (size_t i = 0; i < text.size(); ) {
++        if (std::isspace((unsigned char) text[i])) {
++            has_space = true;
++            i++;
++            continue;
++        }
++
++        // a thin space between digits separates thousands
++        if (text.compare(i, 2, "\\,") == 0) {
++            i += 2;
++            if (!res.empty() && is_digit(res, res.size() - 1) && is_digit(text, i)) {
++                add(",");
++            }
++            continue;
++        }
++
++        const auto wrapper = std::find_if(wrappers.begin(), wrappers.end(), [&](const auto & w) { return text.compare(i, w.size(), w) == 0; });
++        if (wrapper != wrappers.end()) {
++            const size_t start = i + wrapper->size();
++            size_t end = start;
++            for (int32_t depth = 1; end < text.size(); ++end) {
++                depth += text[end] == '{' ? 1 : text[end] == '}' ? -1 : 0;
++                if (depth == 0) {
++                    break;
++                }
++            }
++            if (end < text.size()) {
++                text.erase(end, 1);
++                text.erase(i, wrapper->size());
++                continue;
++            }
++        }
++
++        const auto rule = std::find_if(rules.begin(), rules.end(), [&](const auto & r) {
++            // "\left" must not match the start of "\leftarrow"
++            const size_t end = i + r.first.size();
++            const bool is_word = std::isalpha((unsigned char) r.first.back());
++            return text.compare(i, r.first.size(), r.first) == 0 &&
++                !(is_word && end < text.size() && std::isalpha((unsigned char) text[end]));
++        });
++        if (rule != rules.end()) {
++            if (rule->second == " ") {
++                has_space = true;
++            } else if (!rule->second.empty()) {
++                add(rule->second);
++            }
++            i += rule->first.size();
++            continue;
++        }
++
++        add(text.substr(i++, 1));
++    }
++
++    return res;
++}
++
++// Intent: write simple fractions as "a/b".
++// Constraints: only for numbers or a single letter, and only where the text around it cannot change the meaning: "\frac{1}{4}x" is kept.
++// Boundary conditions: a number before the fraction makes a mixed number, "1\frac{1}{2}" gives "1 1/2".
++static std::string flatten_fractions(const std::string & text) {
++    static const std::string cmd = "\\frac";
++
++    // reads "{12}", "{x}" or "1" and moves pos behind it, empty if it is something else
++    const auto read_arg = [&](size_t & pos) -> std::string {
++        if (pos < text.size() && std::isdigit((unsigned char) text[pos])) {
++            return text.substr(pos++, 1);
++        }
++        const size_t end = pos < text.size() && text[pos] == '{' ? text.find('}', pos) : std::string::npos;
++        if (end == std::string::npos) {
++            return "";
++        }
++        const std::string arg = text.substr(pos + 1, end - pos - 1);
++        const bool is_number = !arg.empty() && std::all_of(arg.begin(), arg.end(), [](unsigned char c) { return std::isdigit(c); });
++        const bool is_letter = arg.size() == 1 && std::isalpha((unsigned char) arg[0]);
++        pos = end + 1;
++        return is_number || is_letter ? arg : "";
++    };
++
++    std::string res;
++    for (size_t i = 0; i < text.size(); ) {
++        if (text.compare(i, cmd.size(), cmd) == 0) {
++            size_t pos = i + cmd.size();
++            const std::string a = read_arg(pos);
++            const std::string b = a.empty() ? "" : read_arg(pos);
++
++            const bool is_mixed = !res.empty() && std::isdigit((unsigned char) res.back());
++            const bool is_free  = (res.empty() || is_mixed || std::string("-+=([{,").find(res.back()) != std::string::npos) &&
++                                  (pos >= text.size() || std::string("-+=)]},.").find(text[pos]) != std::string::npos);
++            if (!b.empty() && is_free) {
++                res += (is_mixed ? " " : "") + a + "/" + b;
++                i = pos;
++                continue;
++            }
++        }
++        res += text[i++];
++    }
++    return res;
++}
++
++std::string server_parallel_normalize(const std::string & answer) {
++    std::string res = flatten_fractions(remove_formatting(answer));
++
++    while (!res.empty() && res.back() == '.') {
++        res.pop_back();
++    }
++
++    // "x=5" is the answer 5, "x=1,y=2" is kept
++    if (res.size() > 2 && std::isalpha((unsigned char) res[0]) && res[1] == '=' && res.find('=', 2) == std::string::npos) {
++        res = res.substr(2);
++    }
++
++    // "(A)" is the choice A
++    if (res.size() == 3 && res[0] == '(' && std::isalpha((unsigned char) res[1]) && res[2] == ')') {
++        res = res.substr(1, 1);
++    }
++
++    if (is_number_with_commas(res)) {
++        res.erase(std::remove(res.begin(), res.end(), ','), res.end());
++    }
++
++    return res;
++}
++
++//
++// server_parallel_group
++//
++
++const char * server_parallel_reason_name(server_parallel_reason reason) {
++    switch (reason) {
++        case SERVER_PARALLEL_REASON_NONE:           return "none";
++        case SERVER_PARALLEL_REASON_QUORUM:         return "quorum";
++        case SERVER_PARALLEL_REASON_MAJORITY:       return "majority";
++        case SERVER_PARALLEL_REASON_FIRST_FINISHED: return "first_finished";
++        case SERVER_PARALLEL_REASON_LIMIT:          return "limit";
++    }
++    return "none";
++}
++
++server_parallel_group::server_parallel_group(const server_parallel_params & params) : m_params(params), m_chains(std::max(0, params.n)) {}
++
++server_parallel_group::chain * server_parallel_group::get(int32_t i) {
++    return i >= 0 && i < (int32_t) m_chains.size() ? &m_chains[i] : nullptr;
++}
++
++bool server_parallel_group::can_vote(const chain & c) const {
++    return !c.answer.empty() && (c.has_final || (c.streak >= m_params.stable && c.p >= m_params.p_min));
++}
++
++void server_parallel_group::on_tokens(int32_t i, int32_t n, bool in_reasoning) {
++    chain * c = get(i);
++    if (!c || n <= 0) {
++        return;
++    }
++    c->n_tokens += n;
++    m_n_tokens  += n;
++    if (in_reasoning) {
++        c->n_since += n;
++    }
++}
++
++// Intent: the only way out of the running state, except for a dropped chain.
++// Constraints: only a running chain can end.
++// Boundary conditions: no effect for an unknown chain or one that ended.
++void server_parallel_group::end_chain(int32_t i, chain_state state) {
++    chain * c = get(i);
++    if (!c || c->state != CHAIN_STATE_RUNNING) {
++        return;
++    }
++    c->state       = state;
++    c->finish_rank = m_n_finished++;
++}
++
++void server_parallel_group::on_finished(int32_t i) {
++    end_chain(i, CHAIN_STATE_FINISHED);
++}
++
++void server_parallel_group::on_stopped(int32_t i) {
++    end_chain(i, CHAIN_STATE_STOPPED);
++}
++
++void server_parallel_group::on_limit(int32_t i) {
++    end_chain(i, CHAIN_STATE_LIMIT);
++}
++
++void server_parallel_group::on_dropped(int32_t i) {
++    chain * c = get(i);
++    if (!c) {
++        return;
++    }
++    c->state     = CHAIN_STATE_DROPPED;
++    c->is_probed = false;
++}
++
++void server_parallel_group::on_probe_start(int32_t i) {
++    chain * c = get(i);
++    if (!c || c->is_probed) {
++        return;
++    }
++    c->is_probed = true;
++    c->is_final  = c->needs_final();
++    c->n_since   = 0;
++    m_n_probes++;
++}
++
++void server_parallel_group::on_probe(int32_t i, const std::string & answer, float p, int32_t n_tokens) {
++    chain * c = get(i);
++    if (!c || !c->is_probed) {
++        return;
++    }
++    c->is_probed = false;
++    c->has_final = c->is_final;
++
++    const std::string norm = server_parallel_normalize(answer);
++    if (norm.empty()) {
++        c->streak = 0;
++    } else {
++        c->streak = norm == c->answer ? c->streak + 1 : 1;
++    }
++    c->answer = norm;
++    c->text   = norm.empty() ? "" : string_strip(answer);
++    c->p      = p;
++
++    m_n_tokens += std::max(0, n_tokens);
++}
++
++void server_parallel_group::on_probe_canceled(int32_t i, int32_t n_tokens) {
++    chain * c = get(i);
++    if (!c || !c->is_probed) {
++        return;
++    }
++    c->is_probed = false;
++    c->n_since   = std::max(c->n_since, m_params.probe_interval);
++
++    m_n_tokens += std::max(0, n_tokens);
++}
++
++void server_parallel_group::on_decided(const server_parallel_result & verdict) {
++    if (is_decided() || !get(verdict.winner)) {
++        return;
++    }
++    m_result = verdict;
++}
++
++int32_t server_parallel_group::next_probe() const {
++    int32_t res = -1;
++    for (int32_t i = 0; i < (int32_t) m_chains.size(); ++i) {
++        const chain & c = m_chains[i];
++        if (c.is_probed) {
++            continue;
++        }
++        if (c.needs_final()) {
++            return i;
++        }
++        if (c.state == CHAIN_STATE_RUNNING && c.n_since >= m_params.probe_interval && (res < 0 || c.n_since > m_chains[res].n_since)) {
++            res = i;
++        }
++    }
++    return res;
++}
++
++int32_t server_parallel_group::weakest() const {
++    const auto n_writers = std::count_if(m_chains.begin(), m_chains.end(), [](const chain & c) { return c.can_write(); });
++
++    // a chain that cannot write goes first, then one without an answer, then the least sure one, then the shortest one
++    const auto is_weaker = [](const chain & a, const chain & b) {
++        if (a.can_write() != b.can_write()) {
++            return !a.can_write();
++        }
++        if (a.answer.empty() != b.answer.empty()) {
++            return a.answer.empty();
++        }
++        if (!a.answer.empty() && a.p != b.p) {
++            return a.p < b.p;
++        }
++        return a.n_tokens < b.n_tokens;
++    };
++
++    int32_t res = -1;
++    for (int32_t i = 0; i < (int32_t) m_chains.size(); ++i) {
++        const chain & c = m_chains[i];
++        const bool can_stop =
++            (c.state == CHAIN_STATE_RUNNING && n_writers >= 2) ||
++            ((c.state == CHAIN_STATE_STOPPED || c.state == CHAIN_STATE_LIMIT) && n_writers >= 1);
++        if (can_stop && (res < 0 || is_weaker(c, m_chains[res]))) {
++            res = i;
++        }
++    }
++    return res;
++}
++
++server_parallel_result server_parallel_group::decide() const {
++    // chains that hold the same answer
++    struct votes {
++        int32_t n       = 0;
++        float   p_sum   = 0.0f;
++        int32_t writer  = -1; // the most sure chain that can write the answer
++        int32_t stopped = -1; // the most sure chain that stopped inside of its reasoning
++        int32_t limit   = -1; // the most sure chain that hit a limit
++    };
++    std::map<std::string, votes> groups;
++
++    bool    is_pending = false;
++    int32_t finished   = -1; // the first chain of each kind that ended
++    int32_t stopped    = -1;
++    int32_t limit      = -1;
++
++    for (int32_t i = 0; i < (int32_t) m_chains.size(); ++i) {
++        const chain & c = m_chains[i];
++
++        const auto set_first = [&](int32_t & first, chain_state state) {
++            if (c.state == state && (first < 0 || c.finish_rank < m_chains[first].finish_rank)) {
++                first = i;
++            }
++        };
++        const auto set_best = [&](int32_t & best, bool ok) {
++            if (ok && (best < 0 || c.p > m_chains[best].p)) {
++                best = i;
++            }
++        };
++
++        is_pending |= c.state == CHAIN_STATE_RUNNING || c.needs_final();
++
++        set_first(finished, CHAIN_STATE_FINISHED);
++        set_first(stopped,  CHAIN_STATE_STOPPED);
++        set_first(limit,    CHAIN_STATE_LIMIT);
++
++        if (!can_vote(c)) {
++            continue;
++        }
++
++        votes & g = groups[c.answer];
++        g.n++;
++        g.p_sum += c.p;
++        set_best(g.writer,  c.can_write());
++        set_best(g.stopped, c.state == CHAIN_STATE_STOPPED);
++        set_best(g.limit,   c.state == CHAIN_STATE_LIMIT);
++    }
++
++    // most votes first, then the higher sum of the probabilities
++    const votes * best_writer = nullptr;
++    const votes * best_ended  = nullptr; // with a chain that ended by itself
++    const votes * best_limit  = nullptr;
++    const auto update = [](const votes *& best, const votes & g, bool ok) {
++        if (ok && (!best || g.n > best->n || (g.n == best->n && g.p_sum > best->p_sum))) {
++            best = &g;
++        }
++    };
++    for (const auto & it : groups) {
++        const votes & g = it.second;
++        update(best_writer, g, g.writer >= 0);
++        update(best_ended,  g, g.writer >= 0 || g.stopped >= 0);
++        update(best_limit,  g, g.limit >= 0);
++    }
++
++    server_parallel_result res;
++    res.n_chains = (int32_t) m_chains.size();
++
++    const auto set = [&](server_parallel_reason reason, int32_t winner, int32_t votes) {
++        res.reason = reason;
++        res.winner = winner;
++        res.votes  = votes;
++        res.answer = votes > 0 ? m_chains[winner].text : "";
++    };
++
++    if (best_writer && best_writer->n >= m_params.agree) {
++        set(SERVER_PARALLEL_REASON_QUORUM, best_writer->writer, best_writer->n);
++    } else if (is_pending) {
++        return res;
++    } else if (best_ended) {
++        set(best_ended->n >= m_params.agree ? SERVER_PARALLEL_REASON_QUORUM : SERVER_PARALLEL_REASON_MAJORITY,
++                best_ended->writer >= 0 ? best_ended->writer : best_ended->stopped, best_ended->n);
++    } else if (finished >= 0) {
++        set(SERVER_PARALLEL_REASON_FIRST_FINISHED, finished, 0);
++    } else if (stopped >= 0) {
++        set(SERVER_PARALLEL_REASON_FIRST_FINISHED, stopped, 0);
++    } else if (best_limit) {
++        set(SERVER_PARALLEL_REASON_LIMIT, best_limit->limit, best_limit->n);
++    } else if (limit >= 0) {
++        set(SERVER_PARALLEL_REASON_LIMIT, limit, 0);
++    }
++
++    return res;
++}
++
++server_parallel_result server_parallel_group::result() const {
++    server_parallel_result res = m_result;
++    res.n_chains     = (int32_t) m_chains.size();
++    res.n_probes     = m_n_probes;
++    res.tokens_total = m_n_tokens;
++    return res;
++}
++
++//
++// server_parallel_probe
++//
++
++server_parallel_probe::server_parallel_probe(std::vector<llama_token> tokens, int32_t n_max, server_parallel_answer answer)
++    : m_tokens(std::move(tokens)), m_n_max(n_max), m_in_braces(answer != SERVER_PARALLEL_ANSWER_LINE), m_text(answer == SERVER_PARALLEL_ANSWER_OPEN_BRACE ? "{" : ""), m_done(m_tokens.empty() || n_max <= 0) {}
++
++llama_token_data server_parallel_pick(const std::vector<llama_token_data> & probs, const std::vector<bool> & is_end) {
++    llama_token_data best = { LLAMA_TOKEN_NULL, 0.0f, 0.0f };
++    llama_token_data end  = best;
++    for (const auto & cur : probs) {
++        const bool ends = !is_end.empty() && is_end[cur.id];
++        auto & res = ends ? end : best;
++        if (res.id == LLAMA_TOKEN_NULL) {
++            res = cur;
++        } else if (ends) {
++            res.p += cur.p;
++        }
++    }
++    return end.id != LLAMA_TOKEN_NULL && end.p >= best.p ? end : best;
++}
++
++bool server_parallel_probe::ends_with_brace() const {
++    return m_in_braces && !m_done && std::count(m_text.begin(), m_text.end(), '{') == std::count(m_text.begin(), m_text.end(), '}') + 1;
++}
++
++llama_token server_parallel_probe::next_token() const {
++    return !m_done && m_pos < m_tokens.size() ? m_tokens[m_pos] : LLAMA_TOKEN_NULL;
++}
++
++void server_parallel_probe::on_added() {
++    if (m_pos < m_tokens.size()) {
++        m_pos++;
++    }
++}
++
++void server_parallel_probe::on_sampled(llama_token token, const std::string & piece, float p, bool is_eog) {
++    if (!needs_output()) {
++        return;
++    }
++
++    m_n_sampled++;
++    m_p *= p;
++
++    if (is_eog) {
++        m_done = true;
++        if (!m_in_braces) {
++            m_answer = m_text;
++        }
++        return;
++    }
++
++    const size_t n_prev = m_text.size();
++    m_text += piece;
++
++    size_t begin = 0;
++    size_t end   = std::string::npos;
++    if (m_in_braces) {
++        const size_t open = m_text.find_first_not_of(" \r\n\t");
++        if (open != std::string::npos && m_text[open] != '{') {
++            m_done = true; // not the answer that was asked for
++            return;
++        }
++        begin = open == std::string::npos ? 0 : open + 1;
++        int32_t depth = 1;
++        for (size_t i = begin; open != std::string::npos && i < m_text.size() && end == std::string::npos; ++i) {
++            depth += m_text[i] == '{' ? 1 : m_text[i] == '}' ? -1 : 0;
++            if (depth == 0) {
++                end = i;
++            }
++        }
++    } else {
++        // line breaks before the answer do not end it
++        const size_t start = m_text.find_first_not_of(" \r\n\t");
++        if (start != std::string::npos) {
++            end = m_text.find('\n', std::max(start, n_prev));
++        }
++    }
++
++    if (end != std::string::npos) {
++        m_answer = m_text.substr(begin, end - begin);
++        m_done   = true;
++    } else if (m_n_sampled >= m_n_max) {
++        m_done = true;
++    } else {
++        m_tokens.push_back(token);
++    }
++}
+diff --git a/tools/server/server-parallel.h b/tools/server/server-parallel.h
+new file mode 100644
+index 0000000..6df27db
+--- /dev/null
++++ b/tools/server/server-parallel.h
+@@ -0,0 +1,302 @@
++#pragma once
++
++#include "common.h"
++#include "llama.h"
++
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <vector>
++
++// parallel reasoning: one request runs several reasoning chains from the same prompt and stops when enough of them agree on the answer
++// Intent: decide when the chains agree and which one writes the answer.
++// Constraints: only the policy, no calls to llama.cpp, slots or JSON - the caller runs the chains and the probes and reports what happened.
++// Boundary conditions: see each unit; chain indices outside of [0, n) are ignored.
++
++// Intent: where the answer of a probe starts and ends.
++// Constraints: follows from the probe text, see server_parallel_make_prompts().
++// Boundary conditions: braces inside of the answer must be balanced.
++enum server_parallel_answer {
++    SERVER_PARALLEL_ANSWER_LINE,       // ends with the line
++    SERVER_PARALLEL_ANSWER_OPEN_BRACE, // the probe text has opened a brace, ends where it closes
++    SERVER_PARALLEL_ANSWER_BRACES,     // the model opens the brace and closes it
++};
++
++// Intent: settings of one group.
++// Constraints: the ranges are checked by the request schema; the prompts are set by the HTTP layer before the task is posted.
++// Boundary conditions: n = 1 is a normal request without a group, but with agree = 1 it is a group of one chain that stops when its own probes are sure.
++struct server_parallel_params {
++    int32_t n              = 1;    // number of reasoning chains
++    int32_t probe_interval = 256;  // reasoning tokens between two probes of a chain
++    int32_t probe_tokens   = 48;   // max tokens of a probed answer
++    int32_t agree          = 2;    // chains that must hold the same answer
++    int32_t stable         = 2;    // equal probes in a row that a running chain needs to vote
++    float   p_min          = 0.8f; // min probability of the answer of a running chain, chains that are asked too early agree on guesses
++
++    std::string probe_prompt; // empty: made from the chat template, see server_parallel_make_prompts()
++
++    std::vector<llama_token> tokens_probe; // for a chain inside the reasoning block: closes the block and asks for the answer
++    std::vector<llama_token> tokens_final; // for a chain after the reasoning block: only asks for the answer
++    server_parallel_answer answer = SERVER_PARALLEL_ANSWER_LINE;
++
++    bool enabled() const { return n > 1 || agree == 1; }
++};
++
++// Intent: texts fed to a probe, and the text that ends the reasoning of the winner.
++// Constraints: plain data.
++// Boundary conditions: none, the fields are set by server_parallel_make_prompts().
++struct server_parallel_prompts {
++    std::string probe; // ends the reasoning and asks for the answer
++    std::string final; // only asks for the answer
++    std::string close; // only ends the reasoning
++    server_parallel_answer answer = SERVER_PARALLEL_ANSWER_LINE;
++};
++
++// Intent: make the probe texts from the tags of the chat template, or split the text given by the user.
++// Constraints: end_tag closes the reasoning block; answer_start is the text the template needs before the answer.
++//   A "{" at the end is left out, the model has to write it: "{D" is one token in many vocabularies, after a lone "{" the model is unsure of an answer that it knows.
++// Boundary conditions: a user text without the end tag is used in both cases; a "{" at its end is removed if there is text before it; empty tags are allowed.
++server_parallel_prompts server_parallel_make_prompts(const std::string & end_tag, const std::string & answer_start, const std::string & probe_prompt);
++
++// Intent: what the request and the server give to a group, without the types of the server.
++// Constraints: filled by the HTTP layer; tokenize must read special tokens.
++// Boundary conditions: the texts of the template are empty for a raw prompt or a template without reasoning.
++struct server_parallel_request {
++    bool    is_supported    = false; // the endpoint can return the result of a group
++    bool    has_tools       = false;
++    bool    has_one_prompt  = true;  // else the response has no place for the result of each prompt
++    int32_t n_cmpl          = 1;
++    int32_t n_slots         = 0;
++    bool    is_kv_unified   = false;
++    bool    has_ctx_shift   = false;
++
++    std::string thinking_start;    // tags of the chat template
++    std::string thinking_end;
++    std::string answer_start;
++    std::string generation_prompt; // end of the prompt made by the template
++
++    std::vector<llama_token> prompt;
++
++    std::function<std::vector<llama_token>(const std::string &)> tokenize;
++    std::function<std::string(const std::vector<llama_token> &)> detokenize;
++};
++
++// Intent: check that a group can run and set its probe texts and the sampling that ends the reasoning of the winner.
++// Constraints: throws std::invalid_argument with a text for the client; changes nothing else than the two settings.
++// Boundary conditions: does nothing if the group is off; the tags of the client are used if the template has none; without a reasoning block probe_prompt ends the reasoning.
++void server_parallel_init(server_parallel_params & parallel, common_params_sampling & sampling, const server_parallel_request & request);
++
++// Intent: make equal short answers compare equal, e.g. "1,024 " and "$1024$", "x = 5" and "5", "\frac{1}{4}" and "1/4", "\text{(A)}" and "A".
++// Constraints: changes the notation only, does no math; different answers must stay different, e.g. "1 1/2" and "11/2".
++// Boundary conditions: returns an empty string when nothing is left, an empty answer never votes.
++std::string server_parallel_normalize(const std::string & answer);
++
++enum server_parallel_reason {
++    SERVER_PARALLEL_REASON_NONE,           // not decided yet
++    SERVER_PARALLEL_REASON_QUORUM,         // enough chains hold the same answer
++    SERVER_PARALLEL_REASON_MAJORITY,       // all chains ended without a quorum, the most common answer wins
++    SERVER_PARALLEL_REASON_FIRST_FINISHED, // no chain has a usable answer, the first one that finished its reasoning wins
++    SERVER_PARALLEL_REASON_LIMIT,          // every chain hit a token or context limit
++};
++
++const char * server_parallel_reason_name(server_parallel_reason reason);
++
++// Intent: the summary that is sent to the client.
++// Constraints: plain data.
++// Boundary conditions: winner = -1 until the group is decided; answer is empty if nobody voted for the winner.
++struct server_parallel_result {
++    int32_t winner       = -1;
++    int32_t votes        = 0;
++    int32_t n_chains     = 0;
++    int32_t n_probes     = 0;
++    int64_t tokens_total = 0; // tokens of all chains and probes
++    server_parallel_reason reason = SERVER_PARALLEL_REASON_NONE;
++    std::string answer;       // what the winner told its last probe
++};
++
++// Intent: hold the last opinion of every chain and find the winner.
++// Constraints: the state changes only in the on_*() methods; at most one probe per chain; a decided group stays decided.
++// Boundary conditions: reports about unknown chains are ignored; a chain that ended does not run again.
++class server_parallel_group {
++public:
++    // Intent: start with all chains running and no opinions.
++    // Constraints: params must be valid, see the request schema.
++    // Boundary conditions: n < 1 gives a group without chains, it is never decided.
++    explicit server_parallel_group(const server_parallel_params & params);
++
++    const server_parallel_params & params() const { return m_params; }
++
++    // Intent: count generated tokens, also for the winner after the decision.
++    // Constraints: only the tokens inside of the reasoning block bring the next probe closer.
++    // Boundary conditions: n <= 0 changes nothing.
++    void on_tokens(int32_t chain, int32_t n, bool in_reasoning);
++
++    // Intent: the chain ended its reasoning and can write the answer, or wrote it already.
++    // Constraints: only a running chain can finish.
++    // Boundary conditions: called again, or for a chain that ended: no effect.
++    void on_finished(int32_t chain);
++
++    // Intent: the chain stopped inside of its reasoning, by a stop word or an end of generation token.
++    // Constraints: only a running chain can stop; it votes like a finished chain, but it has no answer to send.
++    // Boundary conditions: as on_finished().
++    void on_stopped(int32_t chain);
++
++    // Intent: the chain hit a token, time or context limit, its last opinion still counts.
++    // Constraints: only a running chain can hit a limit.
++    // Boundary conditions: as on_finished().
++    void on_limit(int32_t chain);
++
++    // Intent: the slot of the chain is gone, its last opinion still counts but it cannot write the answer.
++    // Constraints: also ends its probe, a later on_probe() is ignored.
++    // Boundary conditions: called again: no effect.
++    void on_dropped(int32_t chain);
++
++    // Intent: a probe was forked from the chain.
++    // Constraints: call only for the chain given by next_probe().
++    // Boundary conditions: a chain that is probed already keeps its first probe.
++    void on_probe_start(int32_t chain);
++
++    // Intent: store the answer of the probe, n_tokens is the number of tokens it decoded.
++    // Constraints: ends the probe of the chain; the probe of a finished or stopped chain is final.
++    // Boundary conditions: an empty answer (no answer, or the probe was lost) removes the opinion of the chain; ignored without a probe.
++    void on_probe(int32_t chain, const std::string & answer, float p, int32_t n_tokens);
++
++    // Intent: the probe was stopped to make room, n_tokens is the number of tokens it decoded.
++    // Constraints: the chain keeps its last opinion.
++    // Boundary conditions: the next probe of the chain is due at once; ignored without a probe.
++    void on_probe_canceled(int32_t chain, int32_t n_tokens);
++
++    // Intent: fix the result, take the verdict from decide().
++    // Constraints: only the first decision counts.
++    // Boundary conditions: a verdict without a winner is ignored.
++    void on_decided(const server_parallel_result & verdict);
++
++    // Intent: the chain to probe next, finished chains first, then the one that waits the longest.
++    // Constraints: read-only.
++    // Boundary conditions: -1 when no probe is due.
++    int32_t next_probe() const;
++
++    // Intent: the chain to stop when the memory is full.
++    // Constraints: read-only; never the last chain that can write the answer. Chains that cannot write go first, their vote stays.
++    // Boundary conditions: -1 when no chain can be stopped.
++    int32_t weakest() const;
++
++    // Intent: apply the rules for the end of the group: quorum, else wait for all chains, else majority, first finished, limit.
++    // Constraints: read-only; a chain that stopped or hit a limit wins only after all chains ended, and only if no chain with the same answer can write.
++    // Boundary conditions: winner = -1 while undecided and when no chain is left.
++    server_parallel_result decide() const;
++
++    bool is_decided() const { return m_result.winner >= 0; }
++
++    // Intent: the fixed decision with the current counters.
++    // Constraints: read-only.
++    // Boundary conditions: winner = -1 while undecided.
++    server_parallel_result result() const;
++
++private:
++    enum chain_state {
++        CHAIN_STATE_RUNNING,
++        CHAIN_STATE_FINISHED,
++        CHAIN_STATE_STOPPED,
++        CHAIN_STATE_LIMIT,
++        CHAIN_STATE_DROPPED,
++    };
++
++    // Intent: what is known about one chain.
++    // Constraints: changed only by the methods of the group.
++    // Boundary conditions: an empty answer means no opinion.
++    struct chain {
++        chain_state state = CHAIN_STATE_RUNNING;
++
++        std::string answer;       // normalized, only for comparing
++        std::string text;         // the same answer as the model wrote it
++        float       p      = 0.0f;
++        int32_t     streak = 0; // equal answers in a row
++
++        bool is_probed  = false; // a probe is running
++        bool is_final   = false; // the probe that is running was forked after the reasoning ended
++        bool has_final  = false; // the final probe is done
++
++        int32_t n_since     = 0;  // reasoning tokens since the last probe
++        int64_t n_tokens    = 0;
++        int32_t finish_rank = -1; // order in which the chains finished or stopped
++
++        // the reasoning ended, one more probe asks for the answer
++        bool needs_final() const { return (state == CHAIN_STATE_FINISHED || state == CHAIN_STATE_STOPPED) && !has_final; }
++
++        bool can_write() const { return state == CHAIN_STATE_RUNNING || state == CHAIN_STATE_FINISHED; }
++    };
++
++    void    end_chain(int32_t i, chain_state state);
++    chain * get(int32_t i);
++    bool    can_vote(const chain & c) const;
++
++    server_parallel_params m_params;
++    std::vector<chain>     m_chains;
++    server_parallel_result m_result;
++
++    int32_t m_n_finished = 0;
++    int32_t m_n_probes   = 0;
++    int64_t m_n_tokens   = 0;
++};
++
++// Intent: the greedy next token of a probe. The tokens that all end the answer ("}", "}.", "}$") count as one choice,
++//         else a model that splits its certainty between them never looks sure.
++// Constraints: probs is sorted, the largest first; is_end has one entry per token of the vocabulary.
++// Boundary conditions: an empty is_end means that no token can end the answer; empty probs give LLAMA_TOKEN_NULL with p = 0.
++llama_token_data server_parallel_pick(const std::vector<llama_token_data> & probs, const std::vector<bool> & is_end);
++
++// Intent: feed a probe one token at a time and collect its answer.
++// Constraints: usually one token per server step, so that the probe fits in the batch of the chains and adds no decode of its own; the server may feed all given tokens at once.
++// Boundary conditions: the answer stays empty if it does not end within n_max tokens.
++class server_parallel_probe {
++public:
++    // Intent: start with the tokens to feed before the first answer token.
++    // Constraints: tokens must not be empty, n_max > 0.
++    // Boundary conditions: with no tokens the probe is done from the start and has no answer.
++    server_parallel_probe(std::vector<llama_token> tokens, int32_t n_max, server_parallel_answer answer);
++
++    bool is_done() const { return m_done; }
++
++    // Intent: the token for the next batch.
++    // Constraints: call only while is_done() is false and no output is awaited.
++    // Boundary conditions: LLAMA_TOKEN_NULL if there is none.
++    llama_token next_token() const;
++
++    // Intent: the token is in the batch.
++    // Constraints: one call per token.
++    // Boundary conditions: no effect after the last token.
++    void on_added();
++
++    // Intent: tell if the last added token needs logits.
++    // Constraints: read-only.
++    // Boundary conditions: false before the end of the fed tokens.
++    bool needs_output() const { return !m_done && m_pos == m_tokens.size(); }
++
++    // Intent: tell if a closing brace would end the answer now.
++    // Constraints: read-only.
++    // Boundary conditions: false if the answer ends with the line, or inside of nested braces.
++    bool ends_with_brace() const;
++
++    // Intent: add a sampled token to the answer.
++    // Constraints: call only when needs_output() is true, piece is the text of the token, p comes from server_parallel_pick().
++    // Boundary conditions: an end of generation token ends the answer, inside of braces there is then no answer; there is none either if the model has to open the brace and writes something else.
++    void on_sampled(llama_token token, const std::string & piece, float p, bool is_eog);
++
++    const std::string & answer()   const { return m_answer; }
++    float               p()        const { return m_p; } // product of the probabilities of all sampled tokens, with the one that ends the answer
++    int32_t             n_tokens() const { return (int32_t) m_pos; }
++
++private:
++    std::vector<llama_token> m_tokens;
++    size_t                   m_pos = 0;
++
++    int32_t m_n_max;
++    bool    m_in_braces;
++
++    std::string m_text; // in braces: with the brace that the probe text opened
++    std::string m_answer;
++    float       m_p         = 1.0f;
++    int32_t     m_n_sampled = 0;
++    bool        m_done      = false;
++};
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e98..0134e4c 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -352,6 +352,47 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+     add((new field_bool("reasoning_control", params.sampling.reasoning_control))
+         ->set_desc("Create the budget sampler on demand so reasoning can be ended at runtime"));
+ 
++    add((new field_json("parallel_reasoning"))
++        ->set_desc("Run several reasoning chains for one completion and stop when enough of them agree on the answer. Object with the optional fields n, probe_interval, probe_tokens, agree, stable, p_min and probe_prompt")
++        ->set_handler([&](field_eval_context & ctx, const json & data) {
++            const json & value = data.at("parallel_reasoning");
++            if (value.is_boolean() && !value.get<bool>()) {
++                return; // same as no field
++            }
++            if (!value.is_object()) {
++                throw std::invalid_argument("Expected an object");
++            }
++
++            // one slot is for the probes
++            server_parallel_params parallel;
++            parallel.n = std::min(4, params_base.n_parallel - 1);
++            if (parallel.n < 2 && json_value(value, "n", json()).is_null()) {
++                throw std::invalid_argument(string_format("needs at least 3 slots, 2 for the chains and one for the probes, but the server has %d, see --parallel", params_base.n_parallel));
++            }
++
++            const int32_t n_seq_max = llama_max_parallel_sequences();
++
++            std::vector<std::unique_ptr<field>> subfields;
++            subfields.emplace_back((new field_num("n",              parallel.n))             ->set_hard_limits(1, n_seq_max));
++            subfields.emplace_back((new field_num("probe_interval", parallel.probe_interval))->set_hard_limits(1, INT32_MAX));
++            subfields.emplace_back((new field_num("probe_tokens",   parallel.probe_tokens))  ->set_hard_limits(1, 1024));
++            subfields.emplace_back((new field_num("agree",          parallel.agree))         ->set_hard_limits(1, n_seq_max));
++            subfields.emplace_back((new field_num("stable",         parallel.stable))        ->set_hard_limits(1, INT32_MAX));
++            subfields.emplace_back((new field_num("p_min",          parallel.p_min))         ->set_hard_limits(0.0f, 1.0f));
++            subfields.emplace_back((new field_str("probe_prompt"))
++                ->set_handler([&](field_eval_context &, const json & obj) {
++                    parallel.probe_prompt = obj.at("probe_prompt").get<std::string>();
++                }));
++            for (const auto & f : subfields) {
++                f->eval(ctx, value);
++            }
++
++            if (parallel.enabled() && parallel.agree > parallel.n) {
++                throw std::invalid_argument("\"agree\" must not be larger than \"n\"");
++            }
++            ctx.params.parallel = parallel;
++        }));
++
+     add((new field_num("reasoning_budget_tokens", params.sampling.reasoning_budget_tokens))
+         ->set_hard_limits(-1, INT32_MAX)
+         ->set_desc("Number of tokens in the reasoning budget (-1 = disabled)"));
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 8a665f9..00429e4 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -478,6 +478,24 @@ json server_task_result_cmpl_final::to_json() {
+     }
+ }
+ 
++// Intent: add the summary of a parallel reasoning request to the response.
++// Constraints: only adds the "parallel_reasoning" key.
++// Boundary conditions: adds nothing for a request with one chain.
++static void add_parallel_result(json & res, const server_parallel_result & parallel) {
++    if (parallel.winner < 0) {
++        return;
++    }
++    res["parallel_reasoning"] = json {
++        {"winner",       parallel.winner},
++        {"votes",        parallel.votes},
++        {"answer",       parallel.answer},
++        {"n_chains",     parallel.n_chains},
++        {"n_probes",     parallel.n_probes},
++        {"tokens_total", parallel.tokens_total},
++        {"reason",       server_parallel_reason_name(parallel.reason)},
++    };
++}
++
+ json server_task_result_cmpl_final::to_json_non_oaicompat() {
+     json res = json {
+         {"index",               index},
+@@ -500,6 +518,7 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
+     if (!stream && !probs_output.empty()) {
+         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
+     }
++    add_parallel_result(res, parallel);
+     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
+ }
+ 
+@@ -540,6 +559,7 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
+         {"usage",              usage_json_oaicompat()},
+         {"id", oaicompat_cmpl_id}
+     };
++    add_parallel_result(res, parallel);
+ 
+     // extra fields for debugging purposes
+     if (verbose) {
+@@ -588,6 +608,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
+         {"usage",              usage_json_oaicompat()},
+         {"id", oaicompat_cmpl_id}
+     };
++    add_parallel_result(res, parallel);
+ 
+     // extra fields for debugging purposes
+     if (verbose) {
+@@ -639,6 +660,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
+         {"system_fingerprint", std::string(llama_build_info())},
+         {"object",             "chat.completion.chunk"},
+     });
++    add_parallel_result(deltas.back(), parallel);
+ 
+     if (include_usage) {
+         // OpenAI API spec for chat.completion.chunks specifies an empty `choices` array for the last chunk when including usage
+@@ -1083,7 +1105,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
+         anthropic_stream_apply_diffs(state.anthropic_stream, oaicompat_msg_diffs, nullptr);
+     }
+ 
+-    if (res_type == TASK_RESPONSE_TYPE_OAI_RESP && !state.oai_resp_created && (is_progress || n_decoded == 1)) {
++    if (res_type == TASK_RESPONSE_TYPE_OAI_RESP && !state.oai_resp_created && (is_progress || is_first)) {
+         state.oai_resp_created = true;
+     }
+ 
+@@ -1190,7 +1212,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
+ }
+ 
+ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
+-    bool first = n_decoded == 1;
++    bool first = is_first;
+     std::time_t t = std::time(0);
+     json choices;
+ 
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 9462e74..bb7e2ee 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -10,6 +10,7 @@
+ 
+ // TODO: prevent including the whole server-common.h as we only use server_tokens
+ #include "server-common.h"
++#include "server-parallel.h"
+ #include "mtmd-helper.h"
+ 
+ 
+@@ -92,6 +93,8 @@ struct task_params {
+     int32_t n_indent  =  0; // minimum line indentation for the generated text in number of whitespace characters
+     int32_t n_cmpl    =  1; // number of completions to generate from this prompt
+ 
++    server_parallel_params parallel; // several reasoning chains for one completion
++
+     int32_t n_cache_reuse = 0; // min chunk size to attempt reusing from the cache via KV shifting (0 = disabled)
+ 
+     int64_t t_max_prompt_ms  = -1; // TODO: implement
+@@ -459,6 +462,8 @@ struct server_task_result_cmpl_final : server_task_result {
+     std::vector<completion_token_output> probs_output;
+     std::vector<std::string>  response_fields;
+ 
++    server_parallel_result parallel; // winner = -1 if the request had one chain
++
+     task_params generation_params;
+ 
+     // response formatting
+@@ -515,6 +520,7 @@ struct server_task_result_cmpl_partial : server_task_result {
+     int32_t n_prompt_tokens_cache;
+ 
+     bool post_sampling_probs;
++    bool is_first = false;    // the first chunk with generated text
+     bool is_progress = false;
+     bool is_begin = false; // whether to send 200 status to HTTP client (begin of SSE stream)
+                            // ref: https://github.com/ggml-org/llama.cpp/pull/23884
+diff --git a/tools/server/tests/unit/test_parallel_reasoning.py b/tools/server/tests/unit/test_parallel_reasoning.py
+new file mode 100644
+index 0000000..4816ebe
+--- /dev/null
++++ b/tools/server/tests/unit/test_parallel_reasoning.py
+@@ -0,0 +1,358 @@
++# Intent: tests of parallel reasoning, where one request runs several chains and gets one answer.
++# Constraints: the test model has no reasoning tags, so all requests set probe_prompt.
++# Boundary conditions: the probe text opens a quote that the model closes on the same line, an answer without an end is no vote; at temperature 0 all chains are equal, which gives a quorum without luck; a high temperature with agree = n gives none.
++import time
++import pytest
++import requests
++from utils import *
++
++server = ServerPreset.tinyllama2()
++
++N_SLOTS   = 6
++N_PREDICT = 128
++PROMPT    = "Once upon a time"
++PROBE     = '\n"Yes, '
++
++
++# Intent: a server with room for one large or two small groups.
++# Constraints: the prompt cache in RAM is off, so that only the slots hold tokens.
++# Boundary conditions: none, each test gets a new object.
++@pytest.fixture(autouse=True)
++def create_server():
++    global server
++    server = ServerPreset.tinyllama2()
++    server.n_slots = N_SLOTS
++    server.n_ctx = 1024
++    server.kv_unified = True
++    server.server_slots = True
++    server.cache_ram = 0
++    server.temperature = 0.0
++    yield
++
++
++# Intent: build the body of a completion request with a group.
++# Constraints: extra goes to the request, all other values to the group; the test model is never sure, so p_min is 0.
++# Boundary conditions: a value in extra replaces the default.
++def make_body(extra=None, **group):
++    return {
++        "prompt": PROMPT,
++        "n_predict": N_PREDICT,
++        "cache_prompt": False,
++        "parallel_reasoning": {"n": 3, "probe_interval": 16, "probe_tokens": 24, "stable": 1, "p_min": 0.0, "probe_prompt": PROBE, **group},
++        **(extra or {}),
++    }
++
++
++# Intent: check the text of a group against the text of the same request without a group.
++# Constraints: temperature 0; without reasoning tags the winner ends its reasoning with the probe text and goes on from there.
++# Boundary conditions: a winner that already hit the token limit has no probe text; the tokenizer of the model puts a space before the probe text.
++def check_text(body, ref):
++    if body["parallel_reasoning"]["reason"] == "limit":
++        assert body["content"] == ref["content"]
++        return
++    parts = body["content"].split(PROBE)
++    assert len(parts) == 2
++    assert len(parts[0]) > 1
++    assert ref["content"].startswith(parts[0].removesuffix(" "))
++
++
++# Intent: wait until no slot works on a request.
++# Constraints: only reads /slots.
++# Boundary conditions: fails after 10 seconds.
++def wait_idle():
++    t_end = time.time() + 10
++    while time.time() < t_end:
++        res = server.make_request("GET", "/slots")
++        assert res.status_code == 200
++        if not any(slot["is_processing"] for slot in res.body):
++            return res.body
++        time.sleep(0.05)
++    pytest.fail("slots are still busy")
++
++
++# Intent: a quorum gives one normal result, the reasoning is the same as without a group.
++# Constraints: temperature 0, the chain after the decision must not depend on the probes.
++# Boundary conditions: none, the short prompt needs no split.
++def test_quorum():
++    server.start()
++    ref = server.make_request("POST", "/completion", {"prompt": PROMPT, "n_predict": N_PREDICT, "cache_prompt": False})
++    res = server.make_request("POST", "/completion", make_body())
++    assert ref.status_code == 200
++    assert res.status_code == 200
++    assert "parallel_reasoning" not in ref.body
++    info = res.body["parallel_reasoning"]
++    assert info["reason"] == "quorum"
++    assert info["votes"] >= 2
++    assert info["answer"]
++    assert 0 <= info["winner"] < 3
++    assert info["n_chains"] == 3
++    assert info["n_probes"] >= 2
++    assert info["tokens_total"] > res.body["tokens_predicted"]
++    check_text(res.body, ref.body)
++    wait_idle()
++
++
++# Intent: one chain with agree = 1 stops when its own probe is sure, without agree = 1 it is a normal request.
++# Constraints: temperature 0; needs only two slots.
++# Boundary conditions: the smallest group.
++def test_single_chain():
++    server.n_slots = 2
++    server.start()
++    ref = server.make_request("POST", "/completion", {"prompt": PROMPT, "n_predict": N_PREDICT, "cache_prompt": False})
++    res = server.make_request("POST", "/completion", make_body(n=1, agree=1))
++    assert res.status_code == 200
++    info = res.body["parallel_reasoning"]
++    assert (info["reason"], info["votes"], info["n_chains"], info["winner"]) == ("quorum", 1, 1, 0)
++    check_text(res.body, ref.body)
++    res = server.make_request("POST", "/completion", make_body(n=1))
++    assert res.status_code == 200
++    assert "parallel_reasoning" not in res.body
++    wait_idle()
++
++
++# Intent: without a quorum the request still ends with one answer.
++# Constraints: stable is larger than the number of probes, so running chains never vote.
++# Boundary conditions: all chains stop at the token limit.
++def test_no_quorum():
++    server.start()
++    res = server.make_request("POST", "/completion", make_body({"temperature": 2.0, "seed": 1}, agree=3, stable=100))
++    assert res.status_code == 200
++    assert res.body["parallel_reasoning"]["reason"] in ("majority", "first_finished", "limit")
++    assert res.body["tokens_predicted"] <= N_PREDICT
++    assert len(res.body["content"]) > 0
++    wait_idle()
++
++
++# Intent: the stream has the same text as the response without stream.
++# Constraints: the result of the group is only in the last chunk.
++# Boundary conditions: the first chunk has all text up to the decision.
++def test_stream():
++    server.start()
++    ref = server.make_request("POST", "/completion", make_body())
++    chunks = list(server.make_stream_request("POST", "/completion", make_body({"stream": True})))
++    assert "".join(chunk["content"] for chunk in chunks) == ref.body["content"]
++    assert len(chunks[0]["tokens"]) > 1
++    assert all("parallel_reasoning" not in chunk for chunk in chunks[:-1])
++    assert chunks[-1]["parallel_reasoning"] == ref.body["parallel_reasoning"]
++
++
++# Intent: a chat stream starts with the role and has one choice.
++# Constraints: OpenAI format.
++# Boundary conditions: the first chunk is the flush of the group and not the first token.
++def test_stream_chat():
++    server.start()
++    body = make_body({"messages": [{"role": "user", "content": PROMPT}], "max_tokens": N_PREDICT, "stream": True})
++    del body["prompt"]
++    chunks = list(server.make_stream_request("POST", "/v1/chat/completions", body))
++    assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
++    assert sum("role" in choice["delta"] for chunk in chunks for choice in chunk["choices"]) == 1
++    assert {choice["index"] for chunk in chunks for choice in chunk["choices"]} == {0}
++    assert sum("parallel_reasoning" in chunk for chunk in chunks) == 1
++
++
++# Intent: two groups, normal requests and a queued group do not change each other.
++# Constraints: all requests use temperature 0, so each result is known; busy slots delay the probes, so the reason is not.
++# Boundary conditions: there are more tasks than slots.
++def test_groups_next_to_other_requests():
++    server.start()
++    normal = {"prompt": "The little dog", "n_predict": 32, "cache_prompt": False}
++    ref_normal = server.make_request("POST", "/completion", normal)
++    ref_group  = server.make_request("POST", "/completion", {"prompt": PROMPT, "n_predict": N_PREDICT, "cache_prompt": False})
++    bodies = [make_body(n=2), normal, make_body(n=2), normal, make_body(n=2), normal]
++    results = parallel_function_calls([(server.make_request, ("POST", "/completion", body)) for body in bodies])
++    for body, res in zip(bodies, results):
++        assert res.status_code == 200
++        if body is normal:
++            assert res.body["content"] == ref_normal.body["content"]
++        else:
++            check_text(res.body, ref_group.body)
++    wait_idle()
++
++
++# Intent: a client that goes away releases the whole group.
++# Constraints: the group cannot come to a decision before the timeout.
++# Boundary conditions: the client leaves before the first text.
++def test_client_disconnect():
++    server.n_ctx = 8192
++    server.n_predict = 4096
++    server.start()
++    body = make_body({"n_predict": 4096, "ignore_eos": True}, n=5, agree=5, stable=1000)
++    with pytest.raises(requests.exceptions.ReadTimeout):
++        server.make_request("POST", "/completion", body, timeout=0.3)
++    wait_idle()
++    res = server.make_request("POST", "/completion", make_body(n=5))
++    assert res.status_code == 200
++
++
++# Intent: many groups leave no cells behind.
++# Constraints: the last prompt needs almost the whole context.
++# Boundary conditions: a single leaked chain would make the last request fail.
++def test_no_leaks():
++    server.start()
++    for seed in range(8):
++        res = server.make_request("POST", "/completion", make_body({"temperature": 1.0, "seed": seed}, n=5))
++        assert res.status_code == 200
++    slots = wait_idle()
++    n_ctx = slots[0]["n_ctx"]
++    res = server.make_request("POST", "/completion", {"prompt": [100 + i % 100 for i in range(n_ctx - 16)], "n_predict": 8})
++    assert res.status_code == 200
++    assert res.body["tokens_evaluated"] == n_ctx - 16
++
++
++# Intent: a context that is too small for all chains drops chains and not the request.
++# Constraints: three chains of 200 tokens do not fit in 512 cells, two do.
++# Boundary conditions: the last chain is never dropped.
++def test_small_context():
++    server.n_ctx = 512
++    server.n_predict = 200
++    server.start()
++    res = server.make_request("POST", "/completion", make_body({"n_predict": 200, "ignore_eos": True, "temperature": 1.0, "seed": 3}, agree=3, stable=1000))
++    assert res.status_code == 200
++    assert res.body["parallel_reasoning"]["n_chains"] == 3
++    assert res.body["tokens_predicted"] == 200
++    assert res.body["truncated"] is False
++    wait_idle()
++
++
++# Intent: requests that cannot work get a clear error.
++# Constraints: status 400 and a message with the cause.
++# Boundary conditions: the server goes on after each error.
++@pytest.mark.parametrize("extra,group,message", [
++    ({},                              {"n": N_SLOTS},        "slots"),
++    ({},                              {"n": 2, "agree": 3},  "agree"),
++    ({},                              {"n": "x"},            "'n'"),
++    ({},                              {"probe_prompt": ""},  "probe_prompt"),
++    ({"n_cmpl": 2},                   {},                    "n > 1"),
++    ({"prompt": [PROMPT, PROMPT]},    {},                    "one prompt"),
++    ({"prompt": [1, 2, 10000000]},    {},                    "invalid tokens"),
++    ({"grammar": 'root ::= "a"'},     {},                    "grammar"),
++    ({"json_schema": {}},             {},                    "json_schema"),
++    ({"parallel_reasoning": 3},       {},                    "object"),
++])
++def test_invalid(extra, group, message):
++    server.start()
++    res = server.make_request("POST", "/completion", make_body(extra, **group))
++    assert res.status_code == 400
++    assert message in res.body["error"]["message"]
++    assert server.make_request("POST", "/completion", {"prompt": PROMPT, "n_predict": 4}).status_code == 200
++
++
++# Intent: without a unified KV cache the chains cannot share cells.
++# Constraints: status 400.
++# Boundary conditions: none, the check does not depend on the sizes.
++def test_needs_unified_kv():
++    server.kv_unified = False
++    server.start()
++    res = server.make_request("POST", "/completion", make_body())
++    assert res.status_code == 400
++    assert "unified" in res.body["error"]["message"]
++
++
++# Intent: without n the group uses the free slots, one of them is for the probes.
++# Constraints: at most 4 chains.
++# Boundary conditions: a server with 2 slots cannot run a group.
++@pytest.mark.parametrize("n_slots,n_chains", [(2, None), (3, 2), (4, 3), (6, 4)])
++def test_default_n(n_slots, n_chains):
++    server.n_slots = n_slots
++    server.start()
++    body = make_body()
++    del body["parallel_reasoning"]["n"]
++    res = server.make_request("POST", "/completion", body)
++    if n_chains is None:
++        assert res.status_code == 400
++        assert "3 slots" in res.body["error"]["message"]
++    else:
++        assert res.status_code == 200
++        assert res.body["parallel_reasoning"]["n_chains"] == n_chains
++
++
++# Intent: the client can set the reasoning tags when the chat template has none.
++# Constraints: no probe_prompt, the probe text comes from the tag of the client.
++# Boundary conditions: the prompt ends outside of the block, so there may be no probe before the end.
++def test_client_tags_without_template_tags():
++    server.start()
++    body = make_body({
++        "messages": [{"role": "user", "content": PROMPT}],
++        "max_tokens": 32,
++        "reasoning_budget_start_tag": "<think>",
++        "reasoning_budget_end_tag": "</think>",
++    })
++    del body["prompt"]
++    del body["parallel_reasoning"]["probe_prompt"]
++    res = server.make_request("POST", "/v1/chat/completions", body)
++    assert res.status_code == 200
++    assert res.body["parallel_reasoning"]["n_chains"] == 3
++
++
++# Intent: a chain that stopped in its reasoning does not take the answer from a chain that can write it.
++# Constraints: the winner of a quorum writes the probe text, which only a chain that did not stop can do.
++# Boundary conditions: some seeds have no quorum, then a stopped chain can win.
++@pytest.mark.parametrize("temperature", [0.5, 0.8])
++def test_stop_word_in_reasoning(temperature):
++    server.n_ctx = 2048
++    server.n_batch = 64
++    server.start()
++    contents = []
++    for seed in range(12):
++        extra = {"temperature": temperature, "seed": seed, "stop": [" big"]}
++        res = server.make_request("POST", "/completion", make_body(extra, n=4))
++        assert res.status_code == 200
++        if res.body["parallel_reasoning"]["reason"] == "quorum":
++            contents.append(res.body["content"])
++    assert len(contents) > 0
++    assert all(PROBE in content for content in contents)
++
++
++# Intent: when the memory is full and no chain can be stopped, only the newest group fails.
++# Constraints: two groups with 500 tokens per chain and one normal request do not fit in 768 cells.
++# Boundary conditions: each group is down to one chain.
++def test_full_memory_ends_only_the_newest_group():
++    server.n_slots = 8
++    server.n_ctx = 768
++    server.n_batch = 32
++    server.start()
++    group  = make_body({"n_predict": 500, "ignore_eos": True, "temperature": 1.0}, n=2, stable=1000)
++    normal = {"prompt": "The little dog", "n_predict": 300, "cache_prompt": False, "ignore_eos": True}
++    results = parallel_function_calls([(server.make_request, ("POST", "/completion", body)) for body in [group, group, normal]])
++    codes = [res.status_code for res in results]
++    assert codes[2] == 200
++    assert sorted(codes[:2]) == [200, 500]
++    wait_idle()
++
++
++# Intent: a request does not wait for a borrowed probe slot.
++# Constraints: the group has all other slots busy with probes; the log tells if a probe was stopped for the request.
++# Boundary conditions: a small group also gets the slots of the probes.
++@pytest.mark.parametrize("n", [1, 2])
++def test_borrowed_slots_are_given_back(n, tmp_path):
++    server.log_path = str(tmp_path / "server.log")
++    server.n_slots = 8
++    server.n_ctx = 16384
++    server.n_predict = 2000
++    server.debug = True
++    server.start()
++    group = make_body({"n_predict": 2000, "ignore_eos": True, "temperature": 1.0}, n=4, agree=4, stable=1000, probe_interval=1, probe_tokens=1024, probe_prompt="{")
++    other = {"prompt": "The little dog", "n_predict": 8, "cache_prompt": False}
++    if n > 1:
++        other = make_body({"n_predict": 8}, n=n)
++
++    # Intent: send the short request when all slots are busy. Constraints: reads /slots only. Boundary conditions: gives up after 10 seconds.
++    def send_other():
++        t_end = time.time() + 10
++        while time.time() < t_end:
++            if all(slot["is_processing"] for slot in server.make_request("GET", "/slots").body):
++                return server.make_request("POST", "/completion", other), time.time()
++            time.sleep(0.01)
++        pytest.fail("the group did not borrow the free slots")
++
++    # Intent: send the group. Constraints: runs next to send_other. Boundary conditions: none.
++    def send_group():
++        return server.make_request("POST", "/completion", group), time.time()
++
++    (res_group, t_group), (res_other, t_other) = parallel_function_calls([(send_group, ()), (send_other, ())])
++    assert res_group.status_code == 200
++    assert res_other.status_code == 200
++    assert t_other < t_group
++    wait_idle()
++    with open(server.log_path, encoding="utf-8", errors="replace") as f:
++        assert "another request needs the slot" in f.read()

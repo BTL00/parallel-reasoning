@@ -1,0 +1,14 @@
+parallel-reasoning
+Copyright 2026 Piotr Bomba
+https://github.com/BTL00/parallel-reasoning
+
+The code, the experiments and the text were produced with an AI agent
+(Claude Opus 5.6) under the direction of Piotr Bomba.
+
+The files in patches/ are not under the Apache License. They are changes to
+llama.cpp (Copyright the ggml authors) and to Strata (Copyright Niko1221 and
+the Strata contributors), both MIT licensed, and are offered under the MIT
+License, see patches/LICENSE.
+
+The AIME, MATH and MMLU-Pro questions quoted in results/ belong to their
+authors and are not covered by the license of this repository.

@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this code or these measurements, please cite this repository."
+title: "Parallel reasoning for llama.cpp: sure stop, quorum and fork-join"
+type: software
+authors:
+  - family-names: Bomba
+    given-names: Piotr
+repository-code: "https://github.com/BTL00/parallel-reasoning"
+license: Apache-2.0
+date-released: "2027-01-01"

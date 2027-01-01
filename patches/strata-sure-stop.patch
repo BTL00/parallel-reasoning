@@ -1,0 +1,646 @@
+diff --git a/docs/DETAILS.md b/docs/DETAILS.md
+index c0b5a2029..243d6e68b 100644
+--- a/docs/DETAILS.md
++++ b/docs/DETAILS.md
+@@ -589,6 +589,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
+ | `reasoning_effort` | model default (high) | Level for requests that name none. The engine has no such option; `--reasoning-effort` in `"args"` is moved here with a note. A request's level and the web page's shared Chat settings win. Inkling-2-Mini too: with no level in a request, the shared Chat settings level, then this key, and only when neither is set its own default (`low`). |
+ | `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
+ | `reasoning_soft_landing` | off | `true` lands the thinking instead of cutting it at the budget, whatever set the budget (config, request, `POST /settings` or the answer room): when 15 % of the budget is left (128 to 2,048 tokens) a short note in the thinking tells the model how many tokens remain, and at the budget the wrap-up waits for the end of a sentence (`.` `!` `?`) for at most 5 % more of it (32 to 512 tokens, and no more than a quarter of the room `max_tokens` leaves). Budgets under 256 tokens are cut as without it (#7072). |
++| `reasoning_sure_stop` | off | `true` ends the thinking once the model is sure of its answer. Every 256 thinking tokens the server samples, at temperature 1, the short final answer the model would give now (at most 2 samples of up to 32 tokens); 5 equal samples in a row close the thinking the way a spent budget does. An object sets the numbers: `{"every": 256, "draws": 2, "equal": 5}`. A request may send `reasoning_sure_stop` itself (`true`, `false` or an object). The samples are never shown and are not counted as output tokens. It is meant for questions with one short final answer; on open questions the samples differ and only cost time. A model can be sure and wrong, so some accuracy can be lost; a larger `equal` is safer and slower. For the Qwen form also start the engine with `--conversation-cache-rewind-keep 1024`, or every sample copies the conversation to RAM. Requests with tools or pictures, raw completions, and the Hy4, Inkling, Ling and Muse families are left as they are. |
+ | `inkling_thinking_budget` | by level | Inkling-2-Mini only: the default thinking budget, in tokens, for a request (and config) that names none. One number for every level; `0` none. Unset: 1,024 at `none` / `minimal`, 2,048 at `low`, 4,096 at `medium`, 8,192 at `high`, 16,384 at `xhigh` / `max`. `STRATA_INKLING_THINKING_BUDGET` in the environment does the same, `STRATA_INKLING_EFFORT` sets the default thinking level (`low`). See [MODELS.md](MODELS.md#inkling-2-mini-thinking-levels). |
+ | `inkling_budget_cap` | `true` | Inkling-2-Mini only (#7133): Claude Code's own default request, `thinking.budget_tokens` of exactly 31,999 on `/v1/messages` (level `high`), is held to the default budget of the level it runs at (above): 8,192 tokens at `high`, not 31,999. Every other budget a client sends goes through as it is: any other `budget_tokens`, `reasoning_budget_tokens` and its aliases (`thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), a budget with `reasoning_effort` and `max_completion_tokens`; a request's own `0` still means no budget; the run config's own `reasoning_budget_tokens` is not capped. `false` (or `STRATA_INKLING_BUDGET_CAP=0` in the environment) lets Claude Code's default use the full 31,999. The first request that is held prints one `[strata] the client's default thinking budget of ...` line. |
+ | `inkling_image_max_mp` | `0.8` on CUDA and CPU, off on HIP, SYCL and Metal | Inkling-2-Mini only: a picture with more megapixels than this is scaled down (same proportions; JPEG stays JPEG, else PNG) before the engine reads it; a picture at or under it, a 1024x768 one for instance, is passed on unchanged (a 1920x1080 screenshot is scaled to about 1190x670). The engine has no GPU picture reader on CUDA: its CPU reader takes about 15 s for 0.25 MP, 1 minute for 0.8 MP, 5.5 minutes for 2 MP and 12 minutes for 3 MP (measured on a 6-core PC, nothing else running), and says nothing meanwhile. One line in the server window names every picture that was scaled. `0` turns the cap off, any number above 0 sets it on every backend. `STRATA_INKLING_IMAGE_MAX_MP` in the environment does the same (the config wins). **Whatever the cap, a request with pictures on the CPU reader is never ended by `engine_silence_s`**: its silence allowance is 3 times the measured time of its pictures plus a minute (at most 3 hours), or your own `engine_silence_s` when that is larger; one line says so. |
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 1c14f845a..51da8e623 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -384,6 +384,7 @@ from serve import expert_heat  # noqa: E402
+ from serve import commit_limit  # noqa: E402
+ from serve import oomd_pacer  # noqa: E402
+ from serve import lastrun  # noqa: E402
++from serve import sure_stop  # noqa: E402
+ from serve import hy4_kind  # noqa: E402
+ from serve import hy4_dialect  # noqa: E402
+ from serve import inkling_kind  # noqa: E402
+@@ -6750,6 +6751,7 @@ class Service:
+         self.inkling_image_max_px = 0                # #7043: pictures for Inkling's CPU reader are scaled down to this many pixels (0: no cap; set at start-up from the config)
+         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+         self.think_eos_ban = True                     # #5839/#9245: default ON — reactively ban stop tokens for one step on mid-thinking EOS
++        self.reasoning_sure_stop = None               # opt-in: end the thinking once the model is sure (sure_stop.SureRule)
+         self.reasoning_soft_landing = False           # opt-in: a note before the budget, the wrap-up at a sentence's end
+         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
+         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
+@@ -7441,6 +7443,55 @@ class Service:
+                 value = cap
+         return value if value > 0 else None
+ 
++    def _sure_stop_for(self, sampling, thinking, tools, force, emb, raw):
++        """Intent: the sure-stop state of one request (serve/sure_stop.py), or None: the request's `reasoning_sure_stop`, else the config's rule.
++        Constraints: only plain text questions of families whose thinking ends with one closing tag; tools, a forced call, pictures and raw completions keep the default path,
++        and so does a request that manages the engine's checkpoints itself (strata_prefix, strata_checkpoint false): the probes need them.
++        Boundary conditions: a request's false turns a configured rule off; a wrong value is a ValueError (a 400)."""
++        asked = (sampling or {}).get("reasoning_sure_stop")
++        rule = self.reasoning_sure_stop if asked is None else sure_stop.parse_rule(asked)
++        if asked is True and self.reasoning_sure_stop is not None:
++            rule = self.reasoning_sure_stop             # true: the configured numbers
++        if rule is None or raw or not thinking or tools or force or emb or self.family not in (None, "qwen4", "nemochonk"):
++            return None
++        if (sampling or {}).get("strata_prefix") or (sampling or {}).get("strata_checkpoint") is False:
++            return None
++        return sure_stop.SureStop(rule)
++
++    def _sure_pin(self, tokens):
++        """Intent: the sampling key that makes the engine keep a checkpoint after `tokens` prompt tokens (strata_prefix, the engine's pin=).
++        A model with recurrent layers cannot step back over a probe: without a near checkpoint it reads the whole reasoning again after each one.
++        Constraints: only for the engines that read pin=; the NemoChonk engine steps back by itself (one request at a time; in batch slots it reads the thinking again).
++        Boundary conditions: no tokens, no key."""
++        return {} if self.family == "nemochonk" or tokens < 1 else {"strata_prefix": {"tokens": tokens}}
++
++    def _sure_probe(self, sure, prefix, sampling, cancel):
++        """Intent: one probe point: sample the answer after `prefix` + the closed thinking, up to the rule's number of draws, and count them in `sure`.
++        Constraints: yields only keep-alives; the drawn text is dropped, so the next pass continues from `prefix`.
++        Boundary conditions: the first draw that breaks the row, a sure model or a cancelled request ends the point; no room in the context: no draw."""
++        ids = prefix + self.tok.encode(REASONING_CLOSE.replace(THINK_END, self.think_end) + sure_stop.PROBE, parse_special=True)
++        if len(ids) + sure_stop.PROBE_MAX_TOKENS + sure_stop.PROBE_SLACK > self.reported_ctx():
++            return
++        for _ in range(sure.rule.draws):
++            text, answer, detok = "", None, Detokenizer(self.tok)
++            keys = {**sure_stop.probe_sampling(sampling, sure.draws_made + 1), **self._sure_pin(len(prefix))}
++            gen = self.engine.generate(ids, sure_stop.PROBE_MAX_TOKENS, keys, cancel)
++            try:
++                for t in gen:
++                    if t is None:
++                        yield "ping", None
++                        continue
++                    if t in self.stop_ids:
++                        break
++                    text += detok.push(t)
++                    answer = sure_stop.boxed_answer(text)
++                    if answer is not None:
++                        break
++            finally:
++                gen.close()                             # STOP + drain, as for every pass
++            if cancel.is_set() or not sure.add(answer or "") or sure.sure:
++                return
++
+     def _release_orphan_encoder(self) -> bool:
+         """The engine is not running but its picture encoder still is (the engine died under a request; the encoder is a process of its own): stop it,
+         and its VRAM goes back, so the free-VRAM check does not count this server's own encoder as "another program" and refuse every load after
+@@ -9801,6 +9852,7 @@ class Service:
+         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
+         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+         loop_wrap = False       # a loop closed like the budget (no effort sentence to swap)
++        sure_wrap = False       # closed because the model is sure (reasoning_sure_stop)
+         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
+         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+@@ -9930,7 +9982,8 @@ class Service:
+                     # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
+                     # only when its slots say they hold too (READY holdb)
+                     hold_end = None
+-                    if (budget and getattr(self.engine, "can_hold", False) is True
++                    sure = self._sure_stop_for(sampling, thinking, tools, force, emb, raw)      # opt-in: None on the default path
++                    if ((budget or sure) and getattr(self.engine, "can_hold", False) is True
+                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
+                             and getattr(self.engine, "split_engine", False) is not True
+                             and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
+@@ -9952,11 +10005,15 @@ class Service:
+                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
+                         was_banned_step = ban_next_one
+                         ban_next_one = False
+-                        held = hold_end is not None and budget is not None and not was_banned_step
++                        if sure is not None and n and not (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
++                            sure = None                 # the thinking is closed (by the model, a banned step or a retry): no more probe points
++                        held = hold_end is not None and (budget is not None or sure is not None) and not was_banned_step
+                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
+                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
+-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) + (landing[1] if landing else 0) - thought),
+-                                                       int(hold_end))   # (soft landing: the grace's end)
++                            hold_at = int(budget) + (landing[1] if landing else 0) if budget is not None else sure.next_at
++                            if sure is not None:
++                                hold_at = min(hold_at, sure.next_at)    # (reasoning_sure_stop: the next probe point, when it comes first)
++                            pass_sampling[HOLD_KEY] = (max(1, hold_at - thought), int(hold_end))   # (soft landing: the grace's end)
+                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
+                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
+                         else:
+@@ -9973,6 +10030,9 @@ class Service:
+                             pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
+                         if draft_downgraded:
+                             pass_sampling = {**(pass_sampling or {}), "spec": 0}
++                        if sure is not None and sure.draws_made:
++                            # reasoning_sure_stop: this pass follows a probe; the next one resumes from its checkpoint (the prompt's last token is read by itself)
++                            pass_sampling = {**(pass_sampling or {}), **self._sure_pin(len(prompt) - 2)}
+                         pass_n += 1
+                         pass_max = 1 if was_banned_step else (max_new - n)
+                         if emb and self.inkling:
+@@ -9982,6 +10042,7 @@ class Service:
+                         recover_prompt = None
+                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                         note = False                    # the landing note is due (reasoning_soft_landing)
++                        probing = False                 # a probe point is reached (reasoning_sure_stop)
+                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
+                         draft_retry = False             # A15: first draft failed (non-GPU-fatal): retry this chat without drafts
+                         hy4_clamp_retry = False         # Hy4 canonicalize expansion exceeded reserved positions before first token
+@@ -10084,6 +10145,11 @@ class Service:
+                                             if not noted and thought >= landing[0] and ended:
+                                                 note = True
+                                                 break
++                                if sure is not None and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
++                                    thought += not budget               # (with a budget it is counted above)
++                                    if thought >= sure.next_at and n < max_new and parser.clean and not detok.pending():
++                                        probing = True
++                                        break
+                                 if (not raw and self.reasoning_loop_recovery and not recovery_count
+                                         and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
+                                         and n >= next_loop_check and parser.clean and not parser.pending
+@@ -10335,7 +10401,7 @@ class Service:
+                                     sampling[constrain.KEY].observe(extra)
+                                 finish = "length"
+                                 continue
+-                        if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
++                        if (held and not (wrap or opens or probing) and not cancel.is_set() and finish != "stop" and not repeated
+                                 and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
+                                 and len(segments) > segments_before):
+                             # the engine stopped at the hold but the cut is not clean yet (a character split across
+@@ -10419,6 +10485,27 @@ class Service:
+                                     finish = "length"
+                                     continue
+                             break
++                        if probing and not cancel.is_set():
++                            # reasoning_sure_stop: ask for the answer the model would give now; sure: close the thinking as a
++                            # spent budget does (below); not sure: go on from the same prefix
++                            try:
++                                yield from self._sure_probe(sure, prompt + seg, sampling, cancel)
++                            except EngineDied as e:     # as in a pass of the reply
++                                finish = "error"
++                                self._say_died(e)
++                                raise
++                            except (ValueError, GpuBusy) as e:      # (EngineNonFinite too) only the side question failed: the reply goes on without probes
++                                print(f"[strata] a probe failed ({e}): no more probes for this request (reasoning_sure_stop)", flush=True)
++                                sure = None
++                            if cancel.is_set():
++                                break
++                            if sure is not None and sure.sure:
++                                wrap = sure_wrap = True
++                            else:
++                                if sure is not None:
++                                    sure.advance(thought)
++                                prompt = prompt + seg
++                                continue
+                         if note and not cancel.is_set():
+                             # reasoning_soft_landing: tell the model how much thinking is left, inside its thinking,
+                             # and go on from there (the same prefix + more as the wrap-up below)
+@@ -10482,7 +10569,11 @@ class Service:
+                         force = None
+                         if max_new - n - len(extra) < 1:
+                             break                       # no room left to answer: "length", as without a budget
+-                        if wrap and loop_wrap:
++                        if wrap and sure_wrap:
++                            sure_wrap = False
++                            print(f"[strata] the model is sure of its answer after {reached} thinking tokens ({sure.draws_made} probes): "
++                                  "closing the thinking (reasoning_sure_stop)", flush=True)
++                        elif wrap and loop_wrap:
+                             loop_wrap = False
+                             print(f"[strata] repeated reasoning detected at {n} tokens (coverage={repeat_coverage:.3f}) "
+                                   "and no effort sentence to swap: wrapping up the thinking (reasoning_loop_recovery)",
+@@ -12749,6 +12840,7 @@ def make_handler(svc: Service):
+             if force and use_mcp:
+                 raise ValueError("a forced tool_choice with MCP tools is not supported")
+             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
++            sure_stop.parse_rule(req.get("reasoning_sure_stop"))  # ... and so is a bad rule
+             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+             if getattr(svc, "nemochonk", False) or getattr(svc, "hy4", False) or getattr(svc, "model_arch", None) == "hy4-flash":              # a predicted output (OpenAI `prediction`): a malformed one is a 400; nemochonk sends `predict=`, hy4-flash sends `prediction=` (Plan 2 E4)
+@@ -13008,6 +13100,10 @@ def make_handler(svc: Service):
+                 svc.reasoning_budget(req)                    # a bad value is a 400 before anything is sent
+             except ValueError as e:
+                 raise ResponsesError(str(e), "reasoning_budget_tokens") from None
++            try:
++                sure_stop.parse_rule(req.get("reasoning_sure_stop"))
++            except ValueError as e:
++                raise ResponsesError(str(e), "reasoning_sure_stop") from None
+             try:
+                 stop_strings(req)
+             except ValueError as e:
+@@ -13187,6 +13283,7 @@ def make_handler(svc: Service):
+             force = None if no_tools else svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
+             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
+             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
++            sure_stop.parse_rule(req.get("reasoning_sure_stop"))  # ... and so is a bad rule
+             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+@@ -14808,6 +14905,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+             except Exception:  # noqa: BLE001
+                 pass
+     svc.reasoning_soft_landing = cfg.get("reasoning_soft_landing") is True  # opt-in, off by default
++    try:
++        svc.reasoning_sure_stop = sure_stop.parse_rule(cfg.get("reasoning_sure_stop"))      # opt-in, off by default
++    except ValueError as e:
++        raise SystemExit(f"[strata] config: {e}") from None
+     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
+         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
+                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)
+diff --git a/terminal/serve/sure_stop.py b/terminal/serve/sure_stop.py
+new file mode 100644
+index 000000000..dcd083b30
+--- /dev/null
++++ b/terminal/serve/sure_stop.py
+@@ -0,0 +1,98 @@
++"""Opt-in "reasoning_sure_stop": end the thinking once the model is sure of its answer.
++
++Intent: a reasoning model often knows its answer long before it closes its thinking.  Every few hundred thinking tokens the server asks it for the answer it
++  would give now, SAMPLED at temperature 1.  Equal draws in a row mean that the model is sure; the thinking is then closed the way a spent budget closes it.
++Constraints: pure computation, no engine and no I/O (server.Service sends the probes).  A probe's text never reaches the client or the reply.  It fits questions
++  with one short final answer; for an open question the draws differ, so the thinking runs to its own end and the probes only cost time.
++Boundary conditions: a missing or false setting gives no rule (the default path is unchanged); a wrong setting is a ValueError; an unreadable draw breaks the row.
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass, fields
++
++#: written after the closed thinking.  It ends BEFORE the brace: in many vocabularies `{D` is one token, and after a lone `{` a sure model looks unsure.
++PROBE = "**Final Answer:** \\boxed"
++PROBE_MAX_TOKENS = 32
++PROBE_SLACK = 8            # positions that the engines keep free at the end of the context
++PROBE_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0}      # the uncut distribution: equal draws mean confidence
++#: request keys that change the model itself: a probe without them would ask another model, and the engine would drop its cached state
++MODEL_KEYS = ("experimental_speed_projection", "loop_passes", "loop_cd_omega", "loop_cd_thinking", "lora")
++
++
++@dataclass(frozen=True)
++class SureRule:
++    """Intent: when to stop.  Constraints: a probe point every `every` thinking tokens, at most `draws` draws per point, `equal` equal draws in a row stop.
++    Boundary conditions: anything but whole numbers in range is a ValueError."""
++    every: int = 256
++    draws: int = 2
++    equal: int = 5
++
++    def __post_init__(self):
++        """Intent: refuse a rule that cannot work.  Constraints: none.  Boundary conditions: true / false are not numbers here."""
++        for name, low, high in (("every", 32, 1 << 20), ("draws", 1, 16), ("equal", 2, 64)):
++            v = getattr(self, name)
++            if isinstance(v, bool) or not isinstance(v, int) or not low <= v <= high:
++                raise ValueError(f"reasoning_sure_stop.{name}={v!r}: expected a whole number from {low} to {high}")
++
++
++def parse_rule(value) -> SureRule | None:
++    """Intent: the setting as a rule.  Constraints: true, false, null or an object with every / draws / equal.  Boundary conditions: an unknown key or type is a ValueError."""
++    if value is None or value is False:
++        return None
++    if value is True:
++        return SureRule()
++    if not isinstance(value, dict) or set(value) - {f.name for f in fields(SureRule)}:
++        raise ValueError(f"reasoning_sure_stop={value!r}: expected true, false or an object with every, draws and equal")
++    return SureRule(**value)
++
++
++def probe_sampling(request: dict | None, seed: int) -> dict:
++    """Intent: the sampling of one draw.  Constraints: the request's own sampling is not used, its MODEL_KEYS are kept.  Boundary conditions: no request sampling is an empty one."""
++    return {**{k: v for k, v in (request or {}).items() if k in MODEL_KEYS}, **PROBE_SAMPLING, "seed": seed}
++
++
++def boxed_answer(text: str) -> str | None:
++    """Intent: what the model wrote inside the braces after PROBE.  Constraints: braces inside the answer are balanced.
++    Boundary conditions: None while the closing brace is missing; '' for a text that does not start with a brace."""
++    text, depth = text.lstrip(), 0
++    for i, c in enumerate(text):
++        depth += (c == "{") - (c == "}")
++        if depth == 0:
++            return text[1:i].strip()
++    return None
++
++
++class SureStop:
++    """Intent: the state of one request: the row of equal answers and where the next probe point is.
++    Constraints: changed only through add() and advance().  Boundary conditions: an empty answer ends the row and never counts as equal."""
++
++    def __init__(self, rule: SureRule):
++        self.rule, self._answer, self._row, self._next_at, self._draws = rule, "", 0, rule.every, 0
++
++    @property
++    def next_at(self) -> int:
++        """Intent: the thinking token of the next probe point.  Constraints: only grows.  Boundary conditions: none, it always exists."""
++        return self._next_at
++
++    @property
++    def draws_made(self) -> int:
++        """Intent: all draws so far (seed and log line).  Constraints: none.  Boundary conditions: 0 before the first draw."""
++        return self._draws
++
++    @property
++    def sure(self) -> bool:
++        """Intent: the row is long enough.  Constraints: none.  Boundary conditions: false before the first draw."""
++        return self._row >= self.rule.equal
++
++    def add(self, answer: str) -> bool:
++        """Intent: count one draw; true when it continues the row.  Constraints: spaces and a final point are layout, not content.  Boundary conditions: see the class."""
++        key = "".join(answer.split()).rstrip(".")
++        same = bool(key) and key == self._answer
++        self._row = self._row + 1 if same else int(bool(key))
++        self._answer = key
++        self._draws += 1
++        return same
++
++    def advance(self, thought: int) -> None:
++        """Intent: set the next probe point after `thought` thinking tokens.  Constraints: always ahead of `thought`.  Boundary conditions: a late (unclean) cut shifts the grid."""
++        self._next_at = thought + self.rule.every
+diff --git a/terminal/serve/test_sure_stop.py b/terminal/serve/test_sure_stop.py
+new file mode 100644
+index 000000000..a0389405c
+--- /dev/null
++++ b/terminal/serve/test_sure_stop.py
+@@ -0,0 +1,293 @@
++"""Opt-in reasoning_sure_stop: the thinking ends once the model is sure of its answer.  No engine, no GPU, no downloads.
++
++Intent: prove the rule (serve/sure_stop.py) and its place in the reply loop with an engine that answers from a script.
++Constraints: the script tells a probe from a thinking pass by the prompt's end only.  Boundary conditions: off by default, tools, an unsure model, a budget that comes first.
++
++    python -m pytest serve/test_sure_stop.py
++"""
++from __future__ import annotations
++
++import json
++import sys
++import threading
++import unittest
++import urllib.error
++import urllib.request
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++from serve import frontend, sure_stop  # noqa: E402
++from serve.frontend import ChatTemplate  # noqa: E402
++from serve.server import HOLD_KEY, IM_END, EngineDied, EngineNonFinite, Service, serve  # noqa: E402
++from serve.test_nemochonk_serve_hold import TEMPLATE, NemochonkHoldTokenizer  # noqa: E402
++from serve.test_think_eos_ban import ThinkByteTokenizer  # noqa: E402
++
++THOUGHT, RULE = "abcdefgh" * 50, {"every": 32, "draws": 2, "equal": 4}
++TOOL = {"type": "function", "function": {"name": "look", "description": "", "parameters": {"type": "object", "properties": {}}}}
++
++
++class ScriptedEngine:
++    """Intent: thinks THOUGHT, answers a probe with the next text of `probes` (the last one again and again), and writes 'Done.' after a closed thinking.
++    Constraints: honours hold= and refuses an empty pass or a full context as the real engines do.
++    Boundary conditions: the thinking goes on where the prompt left it; `fault` is raised by the first probe."""
++    nemochonk_engine, batch, can_hold, can_hold_batch, max_context, fault = True, 0, True, False, 65536, None
++
++    def __init__(self, tok, probes):
++        """Intent: an empty record.  Constraints: none.  Boundary conditions: probes needs one text at least."""
++        self.tok, self.probes, self.last, self.kinds, self.prompts, self.samplings, self.base = tok, list(probes), {}, [], [], [], None
++
++    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++        """Intent: one pass.  Constraints: records the prompt and its kind.  Boundary conditions: ends at max_new, the hold or the end token."""
++        ids, tail = list(ids), self.tok.encode(sure_stop.PROBE, parse_special=True)
++        self.base = self.base or len(ids)
++        close = self.tok.encode("[/THINK]", parse_special=True)[0]
++        if ids[-len(tail):] == tail:
++            kind, text = "probe", self.probes.pop(0) if len(self.probes) > 1 else self.probes[0]
++        elif close in ids[self.base:]:
++            kind, text = "answer", "Done.</s>"
++        else:
++            kind, text = "think", ("[THINK]" + THOUGHT + "[/THINK]Done.</s>")
++        out = self.tok.encode(text, parse_special=True)
++        if kind == "think":
++            out = out[len(ids) - self.base:]
++        self.kinds.append(kind), self.prompts.append(ids), self.samplings.append(dict(sampling or {}))
++        if max_new < 1 or len(ids) + max_new + sure_stop.PROBE_SLACK > self.max_context:
++            raise ValueError(f"bad request: {len(ids)} + {max_new} of {self.max_context}")
++        if kind == "probe" and self.fault:
++            raise self.fault
++        hold, sent = (sampling or {}).get(HOLD_KEY), 0
++        finish = "length"
++        try:
++            for t in out[:max_new]:
++                sent += 1
++                yield t
++                if t == self.tok.special_ids["eos"]:
++                    finish = "stop"
++                    break
++                if hold and t == hold[1]:
++                    hold = None
++                if hold and sent >= hold[0]:
++                    break
++        finally:
++            if hold and sent >= hold[0]:
++                finish = "hold"                         # also when the server stops reading at that token: the real engine is there already
++            self.last = {"finish": finish, "prompt": len(ids), "gen": sent, "reused": 0}
++
++
++class Rule(unittest.TestCase):
++    def test_settings(self):
++        self.assertIsNone(sure_stop.parse_rule(None))
++        self.assertIsNone(sure_stop.parse_rule(False))
++        self.assertEqual(sure_stop.parse_rule(True), sure_stop.SureRule(256, 2, 5))
++        self.assertEqual(sure_stop.parse_rule({"every": 128}).every, 128)
++        for bad in (1, "on", {"evry": 128}, {"every": 1}, {"draws": True}, {"equal": 2.5}, {"draws": 17}, {"equal": 65}):
++            with self.assertRaises(ValueError):
++                sure_stop.parse_rule(bad)
++
++    def test_boxed_answer(self):
++        for text, want in (("{42} is", "42"), (" {\\frac{1}{2}}", "\\frac{1}{2}"), ("{\\frac{1}{2", None), ("", None), ("42}", "")):
++            self.assertEqual(sure_stop.boxed_answer(text), want, text)
++
++    def test_row(self):
++        s = sure_stop.SureStop(sure_stop.SureRule(32, 2, 3))
++        self.assertEqual([s.add(a) for a in ("7", "7", "", "7", "7 ", "7.")], [False, True, False, False, True, True])
++        self.assertTrue(s.sure)
++        s.advance(100)
++        self.assertEqual((s.next_at, s.draws_made), (132, 6))
++
++
++class Loop(unittest.TestCase):
++    def ask(self, probes, request=None, tools=None, rule=RULE, pin=None, max_new=900, context=65536, fault=None):
++        """Intent: one request through the real reply loop; returns (engine, thinking text, answer text, prompt length).
++        Constraints: `pin` replaces Service._sure_pin (the scripted engine is a NemoChonk one, which needs none).  Boundary conditions: None keeps it."""
++        tok = NemochonkHoldTokenizer()
++        eng = ScriptedEngine(tok, probes)
++        eng.max_context, eng.fault = context, fault
++        self.svc = svc = Service(eng, tok, ChatTemplate(TEMPLATE), "sure-stop-test")
++        self.addCleanup(frontend.use_family, frontend._FAMILY)
++        svc.set_family("nemochonk")
++        svc.reasoning_sure_stop = sure_stop.parse_rule(rule)
++        svc._sure_pin = pin or svc._sure_pin
++        ids, thinking, max_new = svc.prepare([{"role": "user", "content": "6*7?"}], tools, {"reasoning_effort": "high"}, max_new=max_new)
++        out = {"reasoning": "", "content": ""}
++        for kind, ev in svc.run(ids, thinking, tools, max_new, {"temperature": 0.0, **(request or {})}, threading.Event()):
++            if kind == "event" and ev.kind in out:
++                out[ev.kind] += ev.text or ""
++            if kind == "done":
++                self.finish = ev["finish"]
++        return eng, out["reasoning"], out["content"], len(ids)
++
++    def test_a_sure_model_stops_early(self):
++        eng, thought, answer, n = self.ask(["{42}"])
++        self.assertEqual(eng.kinds, ["think", "probe", "think", "probe", "probe", "think", "probe", "answer"])   # the first draw has nothing to equal
++        self.assertTrue(thought.startswith(THOUGHT[:90]) and THOUGHT[:120] not in thought)
++        self.assertEqual(answer.strip(), "Done.")
++        self.assertNotIn("boxed", thought + answer)                     # a probe is never shown
++        self.assertNotIn("42", thought + answer)
++        self.assertEqual(eng.prompts[2][:len(eng.prompts[0])], eng.prompts[0])
++        self.assertEqual(eng.prompts[1][:len(eng.prompts[2])], eng.prompts[2])      # the thinking goes on from the probe's own prefix
++        self.assertEqual(eng.samplings[1]["temperature"], 1.0)
++        self.assertIn(eng.tok.encode("[/THINK]", parse_special=True)[0], eng.prompts[1][len(eng.prompts[2]):])     # the thinking is closed before the question
++        seeds = [s["seed"] for s, k in zip(eng.samplings, eng.kinds) if k == "probe"]
++        self.assertEqual(seeds, [1, 2, 3, 4])                           # equal draws must be independent draws
++        self.assertTrue(all(s[HOLD_KEY][0] == 32 for s, k in zip(eng.samplings, eng.kinds) if k == "think"))       # the engine stops by itself
++
++    def test_an_unsure_model_thinks_to_its_end(self):
++        eng, thought, answer, _ = self.ask([f"{{{i}}}" for i in range(99)])
++        self.assertEqual(thought, THOUGHT)
++        self.assertEqual(answer.strip(), "Done.")
++        self.assertNotIn("answer", eng.kinds)
++
++    def test_off_by_default_and_per_request(self):
++        self.assertEqual(self.ask(["{42}"], rule=None)[0].kinds, ["think"])
++        self.assertEqual(self.ask(["{42}"], {"reasoning_sure_stop": False})[0].kinds, ["think"])
++        self.assertIn("probe", self.ask(["{42}"], {"reasoning_sure_stop": RULE}, rule=None)[0].kinds)
++        with self.assertRaises(ValueError):
++            self.ask(["{42}"], {"reasoning_sure_stop": "yes"})
++
++    def test_checkpoints_for_engines_that_cannot_step_back(self):
++        def pin(n):
++            return {"strata_prefix": {"tokens": n}}
++        eng = self.ask([f"{{{i}}}" for i in range(99)], pin=pin)[0]
++        for i, kind in enumerate(eng.kinds):
++            if kind == "probe":                                             # at the end of the thinking so far, before the probe's own text
++                last_think = max(j for j in range(i) if eng.kinds[j] == "think")
++                self.assertEqual(eng.samplings[i]["strata_prefix"]["tokens"], len(eng.prompts[last_think]) + 32)
++            elif i:                                                         # a pass after a probe: the engine reads the last token by itself
++                self.assertEqual(eng.samplings[i]["strata_prefix"]["tokens"], len(eng.prompts[i]) - 2)
++        self.assertNotIn("strata_prefix", eng.samplings[0])
++        self.assertTrue(all("strata_prefix" not in s for s in self.ask(["{42}"])[0].samplings))      # NemoChonk steps back by itself
++
++    def test_a_request_with_tools_is_left_alone(self):
++        self.assertNotIn("probe", self.ask(["{42}"], tools=[TOOL])[0].kinds)
++
++    def test_a_budget_that_comes_first_wins(self):
++        eng, thought, answer, _ = self.ask(["{42}"], {"reasoning_budget_tokens": 20})
++        self.assertEqual(eng.kinds, ["think", "answer"])
++        self.assertNotIn(THOUGHT[:21], thought)
++        self.assertEqual(answer.strip(), "Done.")
++
++    def test_a_budget_after_probes(self):
++        eng, thought, answer, _ = self.ask([f"{{{i}}}" for i in range(99)], {"reasoning_budget_tokens": 100})
++        self.assertEqual(eng.kinds.count("answer"), 1)
++        self.assertNotIn(THOUGHT[:101], thought)
++        self.assertGreater(eng.kinds.count("probe"), 2)
++        self.assertEqual([s[HOLD_KEY][0] for s, k in zip(eng.samplings, eng.kinds) if k == "think"], [32, 32, 32, 4])     # the next probe point, then the budget
++
++    def test_the_token_limit_on_a_probe_point(self):
++        for limit in (32, 64, 65):
++            off = self.ask(["{1}"], max_new=limit, rule=None)[1], self.finish
++            eng, thought, _, _ = self.ask([f"{{{i}}}" for i in range(99)], max_new=limit)
++            self.assertEqual((thought, self.finish), off, limit)
++
++    def test_no_room_for_a_probe_in_the_context(self):
++        n = self.ask(["{42}"], rule=None)[3]
++        eng, thought, _, _ = self.ask(["{42}"], max_new=40, context=n + 40 + sure_stop.PROBE_SLACK)
++        self.assertEqual((eng.kinds, self.finish), (["think", "think"], "length"))
++        self.assertGreater(len(thought), 32)
++
++    def test_a_failed_probe(self):
++        for fault in (EngineNonFinite("nan"), ValueError("refused")):       # only the side question failed
++            eng, thought, answer, _ = self.ask(["{42}"], fault=fault)
++            self.assertEqual((eng.kinds, thought, answer.strip()), (["think", "probe", "think"], THOUGHT, "Done."))
++        with self.assertRaises(EngineDied):
++            self.ask(["{42}"], fault=EngineDied("gone"))
++        self.assertEqual(self.svc.history[-1]["finish"], "error")
++
++    def test_the_keys_that_change_the_model_reach_the_probe(self):
++        eng = self.ask(["{42}"], {"experimental_speed_projection": False, "top_p": 0.5})[0]
++        self.assertIs(eng.samplings[1]["experimental_speed_projection"], False)
++        self.assertEqual(eng.samplings[1]["top_p"], 1.0)
++
++    def test_a_request_with_its_own_checkpoints_is_left_alone(self):
++        for request in ({"strata_checkpoint": False}, {"strata_prefix": {"tokens": 5}}):
++            self.assertNotIn("probe", self.ask(["{42}"], request)[0].kinds)
++
++
++class QwenEngine:
++    """Intent: writes `script` (a Qwen-form reply) from where the prompt left it; every probe gets another answer.
++    Constraints: honours hold=.  Boundary conditions: a banned end token is skipped, as the logit bias makes the engine do."""
++    batch, max_context, split_engine, gen, can_hold, can_hold_batch = 0, 65536, False, 1, True, False
++
++    def __init__(self, tok, script):
++        """Intent: an empty record.  Constraints: none.  Boundary conditions: none, any script is taken."""
++        self.tok, self.info, self.last, self.kinds, self.base, self.skipped = tok, {"logit_bias": 1}, None, [], None, 0
++        self.script, self.eos = tok.encode(script, parse_special=True), tok.encode(IM_END, parse_special=True)[0]
++
++    def alive(self):
++        """Intent: the server's health question.  Constraints: none.  Boundary conditions: always true."""
++        return True
++
++    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++        """Intent: one pass.  Constraints: records its kind.  Boundary conditions: an empty pass is refused as the real engine does."""
++        ids, sampling, tail = list(ids), sampling or {}, self.tok.encode(sure_stop.PROBE, parse_special=True)
++        self.base = self.base or len(ids)
++        self.kinds.append("probe" if ids[-len(tail):] == tail else "pass")
++        if max_new < 1:
++            raise ValueError("bad request: max_new")
++        if self.kinds[-1] == "probe":
++            out = self.tok.encode("{%d}" % len(self.kinds), parse_special=True)
++        else:
++            self.skipped += bool(sampling.get("logit_bias"))
++            out = self.script[len(ids) - self.base + self.skipped:]
++        hold, sent, finish = sampling.get(HOLD_KEY), 0, "length"
++        try:
++            for t in out[:max_new]:
++                sent += 1
++                yield t
++                if t == self.eos:
++                    finish = "stop"
++                    break
++                if hold and t == hold[1]:
++                    hold = None
++                if hold and sent >= hold[0]:
++                    break
++        finally:
++            finish = "hold" if hold and sent >= hold[0] else finish
++            self.last = {"finish": finish, "prompt_tokens": len(ids), "generated": sent, "reused": 0}
++
++
++class Routes(unittest.TestCase):
++    THOUGHT, ANSWER = "abcdefgh " * 60, "The answer text is here and long. " * 4
++
++    def post(self, path, body, script=None):
++        """Intent: one request to a served scripted engine; returns (engine, status, body text).  Constraints: loopback only.  Boundary conditions: an HTTP error is a result."""
++        tok = ThinkByteTokenizer()
++        eng = QwenEngine(tok, script or self.THOUGHT + "</think>\n\n" + self.ANSWER + IM_END)
++        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        svc.stop_ids = {eng.eos}
++        httpd = serve(svc, port=0)
++        self.addCleanup(httpd.server_close)
++        self.addCleanup(httpd.shutdown)
++        data = json.dumps({"model": "m", "max_tokens": 900, "temperature": 0, **body}).encode()
++        request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}{path}", data, {"Content-Type": "application/json"})
++        try:
++            with urllib.request.urlopen(request, timeout=30) as r:
++                return eng, r.status, r.read().decode()
++        except urllib.error.HTTPError as e:
++            return eng, e.code, e.read().decode()
++
++    def test_a_bad_rule_is_a_400_before_anything_is_sent(self):
++        chat = {"messages": [{"role": "user", "content": "q"}]}
++        for path, body in (("/v1/chat/completions", chat), ("/v1/responses", {"input": "q"}), ("/v1/messages", chat)):
++            for stream in (False, True):
++                eng, status, _ = self.post(path, {**body, "stream": stream, "reasoning_sure_stop": "yes"})
++                self.assertEqual((status, eng.kinds), (400, []), (path, stream))
++
++    def test_the_token_limit_on_a_probe_point(self):
++        eng, status, text = self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "q"}], "max_tokens": 256, "reasoning_sure_stop": True})
++        self.assertEqual((status, json.loads(text)["choices"][0]["finish_reason"]), (200, "length"))
++
++    def test_no_probe_points_after_the_thinking_is_closed_by_a_banned_step(self):
++        script = self.THOUGHT[:300] + IM_END + "</think>\n\n" + self.ANSWER + IM_END
++        eng, status, text = self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "q"}],
++                                                                "reasoning_sure_stop": {"every": 302, "draws": 1, "equal": 5}}, script)
++        self.assertIn(self.ANSWER.strip(), json.loads(text)["choices"][0]["message"]["content"])
++        self.assertLessEqual(len(eng.kinds), 4)
++
++
++if __name__ == "__main__":
++    unittest.main()
